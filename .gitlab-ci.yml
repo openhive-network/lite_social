@@ -1,0 +1,176 @@
+stages:
+- lint
+- test
+- build
+
+variables:
+  DOCKER_BUILDER_TAG: "latest"
+  DOCKER_DIND_TAG: "latest"
+  IMAGE_REMOVER_TAG: "latest"
+  GIT_STRATEGY: fetch
+  GIT_DEPTH: 0
+  GIT_CLONE_PATH: $CI_BUILDS_DIR/fetch/$CI_RUNNER_SHORT_TOKEN/$CI_CONCURRENT_ID/$CI_PROJECT_PATH
+  # Testnet HAF image carrying the l2_framework crypto C functions
+  # (hive.l2_transaction_digest / l2_pubkey_to_bytea; in HAF develop since haf!1014).
+  # HAF tags images by the last commit touching HAF sources (tests excluded), so this is
+  # develop's last source commit, not necessarily its head. HAF_COMMIT selects the HAF
+  # checkout cloned for the test-tools harness (tests/integration/haf-local-tools).
+  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:6f476cfd"
+  HAF_COMMIT: "develop"
+  # lite_social is a CONSUMER of the l2_framework, lite_account AND lite_posts: all three
+  # are installed first (schemas `l2`, `lite_account`, `lite_posts`). Clone them for the
+  # e2e test; point these at the repos + refs that contain their db/ install scripts.
+  # hivemind is stood in for by tests/sql/hivemind_app_stub.sql.
+  L2_FRAMEWORK_PROJECT: "hive/l2_framework"
+  L2_FRAMEWORK_COMMIT: "master"
+  LITE_ACCOUNT_PROJECT: "hive/lite_account"
+  LITE_ACCOUNT_COMMIT: "master"
+  LITE_POSTS_PROJECT: "hive/lite_posts"
+  LITE_POSTS_COMMIT: "master"
+
+# Branch pipelines (what Workflows/Branch-Pipelines.gitlab-ci.yml gives), minus
+# AIDEV's branches: ai/* and session/* are verified by AIDEV's own slots
+# (.aidev/project.yaml), and aidev/integration only when started by hand or by
+# `aidev handoff` (web/api), so a promote's push does not run the e2e twice.
+workflow:
+  rules:
+  - if: $CI_COMMIT_BRANCH =~ /^(ai|session)\//
+    when: never
+  - if: $CI_COMMIT_BRANCH == "aidev/integration" && $CI_PIPELINE_SOURCE !~ /^(web|api)$/
+    when: never
+  - if: $CI_COMMIT_TAG
+  - if: $CI_COMMIT_BRANCH
+
+include:
+- project: 'hive/common-ci-configuration'
+  ref: develop
+  file:
+  - '/templates/docker_image_jobs.gitlab-ci.yml'
+
+default:
+  hooks:
+    pre_get_sources_script:
+    - |
+      (
+      cd "${CI_PROJECT_DIR:-/builds}" 2>/dev/null || exit 0
+      if [ -d ".git" ]; then
+        find .git -name "*.lock" -delete 2>/dev/null || true
+        if ! git rev-parse HEAD >/dev/null 2>&1; then
+          rm -rf .git
+        fi
+      fi
+      )
+
+.lint_job:
+  extends: .job-defaults
+  stage: lint
+  variables:
+    GIT_SUBMODULE_STRATEGY: none
+  artifacts:
+    name: lint-results
+    when: always
+  tags:
+  - public-runner-docker
+
+lint_bash_scripts:
+  extends: .lint_job
+  image: koalaman/shellcheck-alpine:latest
+  script:
+  - find . -name .git -type d -prune -o -type f -name
+    \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
+  artifacts:
+    paths:
+    - shellcheck-checkstyle-result.xml
+
+lint_sql_scripts:
+  extends: .lint_job
+  image:
+    name: sqlfluff/sqlfluff:2.1.4
+    entrypoint: [""]
+  script:
+  - sqlfluff lint --format yaml --write-output sql-lint.yaml --dialect postgres ||
+    true
+  - |
+    if [ -f sql-lint.yaml ]; then
+      cat sql-lint.yaml
+    fi
+  artifacts:
+    paths:
+    - sql-lint.yaml
+
+# lite_social testnet integration test (scripts/run_e2e_test.sh) under the test-tools
+# harness against a testnet HAF: install the framework + lite_account + lite_posts + the
+# hivemind stand-in + lite_social, register a lite account, send it L2 social ops, drive
+# all four loops, and assert the tables, receipts and the hivemind dependency gate.
+#
+# Skipped unless HAF_TESTNET_IMAGE is set (needs a testnet HAF image carrying the l2
+# crypto C functions). HAF_COMMIT selects the HAF checkout cloned for the harness;
+# L2_FRAMEWORK_*, LITE_ACCOUNT_* and LITE_POSTS_* select the dependency apps installed first.
+test_e2e:
+  extends: .docker_image_builder_job_template
+  stage: test
+  needs: []
+  rules:
+  - if: '$HAF_TESTNET_IMAGE == ""'
+    when: never
+  - when: on_success
+  before_script:
+  - !reference [.docker_image_builder_job_template, before_script]
+  - |
+    docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
+  script:
+  # Clone HAF (only for the test-tools harness -- hived comes from HAF_TESTNET_IMAGE), the
+  # l2_framework, lite_account and lite_posts (all installed first). All clones use this
+  # job's token, so hive/haf, hive/l2_framework, hive/lite_account and hive/lite_posts must
+  # each allow this project's CI job token (their CI job-token allowlists).
+  - git clone --depth 1 --branch "$HAF_COMMIT"
+      "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/hive/haf.git" haf_src
+  - git clone --depth 1 --branch "$L2_FRAMEWORK_COMMIT"
+      "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${L2_FRAMEWORK_PROJECT}.git" l2_framework_src
+  - git clone --depth 1 --branch "$LITE_ACCOUNT_COMMIT"
+      "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${LITE_ACCOUNT_PROJECT}.git" lite_account_src
+  - git clone --depth 1 --branch "$LITE_POSTS_COMMIT"
+      "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${LITE_POSTS_PROJECT}.git" lite_posts_src
+  - HAF_SRC_DIR="$CI_PROJECT_DIR/haf_src"
+      L2_FRAMEWORK_DIR="$CI_PROJECT_DIR/l2_framework_src"
+      LITE_ACCOUNT_DIR="$CI_PROJECT_DIR/lite_account_src"
+      LITE_POSTS_DIR="$CI_PROJECT_DIR/lite_posts_src"
+      "$CI_PROJECT_DIR/scripts/run_e2e_test.sh"
+  artifacts:
+    when: always
+    reports:
+      junit: lite_social_e2e_report.xml
+    paths:
+    - lite_social_e2e_report.xml
+  tags:
+  - public-runner-docker
+
+# Same test, installed with --app-id overrides: proves a deployment can run in its own
+# on-chain namespace (test custom_json ids) without any release-side filtering.
+test_e2e_test_namespace:
+  extends: test_e2e
+  variables:
+    LITE_ACCOUNT_APP_ID: "lite_account_test"
+    LITE_POSTS_APP_ID: "lite_posts_test"
+    LITE_SOCIAL_APP_ID: "lite_social_test"
+
+# App image (install_app | process_blocks entrypoints), same pattern as l2_framework:
+# <registry>/<project>/lite-social:<short sha>, plus :latest on the default branch and the tag
+# name on protected tags.
+build_images:
+  extends: .docker_image_builder_job_template
+  stage: build
+  before_script:
+  - !reference [.docker_image_builder_job_template, before_script]
+  - |
+    echo -e "\e[0Ksection_start:$(date +%s):login[collapsed=true]\r\e[0KLogging to Docker registry..."
+    docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
+    echo -e "\e[0Ksection_end:$(date +%s):login\r\e[0K"
+  - |
+    export DOCKER_BUILDKIT=1
+  script:
+  - |
+    export DOCKER_BUILDKIT=1
+    $CI_PROJECT_DIR/scripts/build_images.sh --push
+  tags:
+  - public-runner-docker

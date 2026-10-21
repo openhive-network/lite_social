@@ -1,0 +1,84 @@
+#! /bin/bash
+# Install the lite_social HAF app into a database that already has a running HAF instance
+# and the three apps it consumes: the l2_framework (schema/context `l2`), lite_account
+# (`lite_account`) and lite_posts (`lite_posts`) -- plus hivemind (`hivemind_app`), whose
+# account, community and role tables the app reads at INDEX time (community moderation ops
+# are validated against the signer's hivemind role when they are applied).
+#
+# The schema and HAF context are `lite_social` (fixed). The custom_json id this
+# installation listens on (= the in-body `app` field) defaults to `lite_social` and can be
+# overridden with --app-id so a test deployment uses its own on-chain namespace (e.g.
+# lite_social_test) and the release never has to filter test data out.
+#
+# Dependency gating: the app is registered with the HAF application registry depending on
+# l2, lite_account, lite_posts and hivemind_app, so its loop never runs ahead of any of
+# them. hivemind registers itself (hivemind_app.completed_block_num) when its sync starts,
+# so install lite_social AFTER hivemind is installed. --hivemind-app names that registry
+# entry; an EMPTY value drops the hivemind dependency altogether, which is only for a
+# database without hivemind (the harness uses a stub instead -- see tests/sql/).
+set -e
+set -o pipefail
+
+SCRIPTPATH="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 || exit 1; pwd -P )"
+SRCPATH="${SCRIPTPATH}/.."
+
+print_help () {
+    echo "Usage: $0 [OPTION[=VALUE]]..."
+    echo "  --host=VALUE              PostgreSQL host (default: haf)"
+    echo "  --port=NUMBER             PostgreSQL port (default: 5432)"
+    echo "  --postgres-url=URL        Full PostgreSQL URL (overrides host/port)"
+    echo "  --is_forking=TRUE/FALSE   Whether the app context is forking (default: true)"
+    echo "  --app-id=NAME             custom_json id (= in-body app) to listen on (default: lite_social);"
+    echo "                            use e.g. lite_social_test to keep test traffic out of the release namespace"
+    echo "  --start-block=NUMBER|head first block to scan (default: 1 = genesis). Blocks before it are"
+    echo "                            never processed: only for a fresh deployment / new custom_json namespace"
+    echo "  --hivemind-app=NAME       hivemind's HAF application-registry name the loop is gated on"
+    echo "                            (default: hivemind_app); EMPTY removes the hivemind dependency"
+    echo "                            (a database without hivemind -- tests only)"
+    echo "  --help"
+}
+
+POSTGRES_USER=${POSTGRES_USER:-"haf_admin"}
+POSTGRES_HOST=${POSTGRES_HOST:-"haf"}
+POSTGRES_PORT=${POSTGRES_PORT:-5432}
+POSTGRES_URL=${POSTGRES_URL:-""}
+IS_FORKING=${IS_FORKING:-"true"}
+APP_ID=${APP_ID:-""}
+START_BLOCK=${START_BLOCK:-""}
+HIVEMIND_APP=${HIVEMIND_APP-"hivemind_app"}
+# reported by lite.get_info once the serving overlay exists; the image sets it from the
+# build's commit. A full sha is cut to the 8 chars of the image tag.
+VERSION=${LITE_SOCIAL_VERSION:-$(git -C "$SRCPATH" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}
+if [[ "$VERSION" =~ ^[0-9a-f]{40}$ ]]; then
+  VERSION=${VERSION:0:8}
+fi
+SCHEMA="lite_social"
+POSTGRES_APP_NAME=lite_social_install
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --host=*)          POSTGRES_HOST="${1#*=}" ;;
+    --port=*)          POSTGRES_PORT="${1#*=}" ;;
+    --postgres-url=*)   POSTGRES_URL="${1#*=}" ;;
+    --is_forking=*)     IS_FORKING="${1#*=}" ;;
+    --app-id=*)         APP_ID="${1#*=}" ;;
+    --start-block=*)    START_BLOCK="${1#*=}" ;;
+    --hivemind-app=*)   HIVEMIND_APP="${1#*=}" ;;
+    --help)             print_help; exit 0 ;;
+    *) echo "ERROR: '$1' is not a valid option"; print_help; exit 1 ;;
+  esac
+  shift
+done
+
+POSTGRES_ACCESS=${POSTGRES_URL:-"postgresql://$POSTGRES_USER@$POSTGRES_HOST:$POSTGRES_PORT/haf_block_log?application_name=${POSTGRES_APP_NAME}"}
+
+echo "Installing lite_social into schema/context '${SCHEMA}' (custom_json id '${APP_ID:-$SCHEMA}', hivemind app '${HIVEMIND_APP:-<none>}')..."
+
+psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
+  -c "CREATE SCHEMA IF NOT EXISTS ${SCHEMA};"
+
+psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
+  -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET custom.start_block = '$START_BLOCK'; SET custom.version = '$VERSION'; SET custom.hivemind_app = '$HIVEMIND_APP'; SET SEARCH_PATH TO ${SCHEMA};" \
+  -f "$SRCPATH/db/lite_social.sql"
+
+echo "lite_social installed."
