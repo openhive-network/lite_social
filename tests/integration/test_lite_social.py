@@ -333,7 +333,7 @@ class Phase:
 
     _nonces = itertools.count()
 
-    def __init__(self, session, sign, wallet, init_node, relay: str):
+    def __init__(self, session, sign, wallet, init_node, relay: str) -> None:
         self.session, self.sign, self.wallet, self.relay = session, sign, wallet, relay
         self.expiration = future_iso(init_node)
         self.items: list[tuple[str, str, tuple[str, str | None]]] = []   # label, json, receipt
