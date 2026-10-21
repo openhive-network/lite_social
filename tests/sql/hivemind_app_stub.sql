@@ -1,7 +1,8 @@
 -- A stand-in for hivemind in a database that has none (the harness and the AIDEV install
 -- step). lite_social depends on hivemind at INDEX time: its loop is gated on the registry
--- entry `hivemind_app` and its community moderation ops read hivemind_app.hive_accounts /
--- hive_communities / hive_roles. This creates those three tables in hivemind's shape
+-- entry `hivemind_app`, its ops read hivemind_app.hive_accounts / hive_communities /
+-- hive_roles (identities, communities, moderation) and hive_posts / hive_permlink_data
+-- (reblogs of L1 root posts). This creates those tables in hivemind's shape
 -- (hive/hivemind db/sql_scripts/schema/create_tables.sql, the columns the app reads), a
 -- DETACHED context of that name (the registry needs one; detached, it never holds HAF's
 -- event queue back) and the registry entry with a completed-block function the tests
@@ -32,6 +33,24 @@ CREATE TABLE IF NOT EXISTS hivemind_app.hive_roles (
     role_id SMALLINT NOT NULL DEFAULT 0,
     title VARCHAR(140) NOT NULL DEFAULT '',
     CONSTRAINT hive_roles_pk PRIMARY KEY (account_id, community_id)
+);
+
+CREATE TABLE IF NOT EXISTS hivemind_app.hive_permlink_data (
+    id SERIAL PRIMARY KEY,
+    permlink VARCHAR(255) COLLATE "C" NOT NULL,
+    CONSTRAINT hive_permlink_data_permlink UNIQUE (permlink)
+);
+
+-- depth 0 = a root post; counter_deleted > 0 = a deleted post (hivemind keeps the row)
+CREATE TABLE IF NOT EXISTS hivemind_app.hive_posts (
+    id INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    permlink_id INTEGER NOT NULL,
+    community_id INTEGER,
+    depth SMALLINT NOT NULL,
+    counter_deleted INTEGER NOT NULL DEFAULT 0,
+    CONSTRAINT hive_posts_pkey PRIMARY KEY (id),
+    CONSTRAINT hive_posts_ux1 UNIQUE (author_id, permlink_id, counter_deleted)
 );
 
 CREATE TABLE IF NOT EXISTS hivemind_app.stub_state (

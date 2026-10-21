@@ -84,6 +84,9 @@ docker exec "$CONTAINER" bash -lc '
   }
   python3.14 -m pipx install poetry==2.1.3 >/dev/null
   cd /haf_src/tests/integration/haf-local-tools && poetry install
+  # the test module itself needs these (JCS sizing, bulk stub inserts); the AIDEV runtime
+  # image bakes the same two into the harness env (.aidev/runtime/Dockerfile)
+  poetry run pip install -q rfc8785 "psycopg[binary]"
 '
 
 echo "Staging the test ..."
