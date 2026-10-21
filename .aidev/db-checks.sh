@@ -55,6 +55,10 @@ step_install() {
         > "$out/install-deps.txt" || return 1
     [ "$(paste -sd, "$out/install-deps.txt")" = "hivemind_app,l2,lite_account,lite_posts" ] || {
         cat "$out/install-deps.txt"; echo "unexpected registry dependencies"; return 1; }
+    # The install registers lite_social with lite_posts' serving seam.
+    [ "$(psql "$db_url" -v ON_ERROR_STOP=on -tAc \
+        "SELECT lite_posts.intercept('lite', 'get_info', '{}')->'apps'->>'social'")" = "lite_social" ] || {
+        echo "lite.get_info does not list apps.social after the install"; return 1; }
     # Reinstall over installed dependencies (what a haf_api_node `up` does): it must
     # notice the context and skip, not fail.
     scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-again.log" 2>&1 || {
