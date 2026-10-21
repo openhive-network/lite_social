@@ -210,6 +210,10 @@ INSERT INTO app_config (key, value)
 VALUES ('version', COALESCE(NULLIF(current_setting('custom.version', true), ''), 'unknown'))
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 
+-- Serving (db/lite_wrapper.sql) lists who follows a DID's blacklist / mute list. Outside the
+-- install block so an existing deployment gets it.
+CREATE INDEX IF NOT EXISTS idx_list_follows_source ON list_follows (source);
+
 -- ---------------------------------------------------------------------------
 -- Validation helpers. Each RAISEs the message the `rejected` receipt carries.
 -- ---------------------------------------------------------------------------

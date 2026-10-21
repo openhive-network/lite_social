@@ -16,6 +16,12 @@
 # so install lite_social AFTER hivemind is installed. --hivemind-app names that registry
 # entry; an EMPTY value drops the hivemind dependency altogether, which is only for a
 # database without hivemind (the harness uses a stub instead -- see tests/sql/).
+#
+# Serving: db/lite_wrapper.sql is applied after the app and registers lite_social with
+# lite_posts' serving seam (lite_posts.register_intercept_extension; idempotent, so a
+# reinstall re-registers and rebuilds lite_posts' dispatcher). --hivemind-role grants
+# hivemind's PostgREST role what the seam reaches in lite_social; a role that does not exist
+# is skipped with a warning. Install lite_posts with the same --hivemind-role.
 set -e
 set -o pipefail
 
@@ -35,6 +41,8 @@ print_help () {
     echo "  --hivemind-app=NAME       hivemind's HAF application-registry name the loop is gated on"
     echo "                            (default: hivemind_app); EMPTY removes the hivemind dependency"
     echo "                            (a database without hivemind -- tests only)"
+    echo "  --hivemind-role=NAME      Grant this DB role (hivemind's PostgREST role) what the lite.* social"
+    echo "                            methods reach in lite_social"
     echo "  --help"
 }
 
@@ -46,7 +54,8 @@ IS_FORKING=${IS_FORKING:-"true"}
 APP_ID=${APP_ID:-""}
 START_BLOCK=${START_BLOCK:-""}
 HIVEMIND_APP=${HIVEMIND_APP-"hivemind_app"}
-# reported by lite.get_info once the serving overlay exists; the image sets it from the
+HIVEMIND_ROLE=${HIVEMIND_ROLE:-""}
+# reported by lite.get_info (extensions[].version); the image sets it from the
 # build's commit. A full sha is cut to the 8 chars of the image tag.
 VERSION=${LITE_SOCIAL_VERSION:-$(git -C "$SRCPATH" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}
 if [[ "$VERSION" =~ ^[0-9a-f]{40}$ ]]; then
@@ -64,6 +73,7 @@ while [ $# -gt 0 ]; do
     --app-id=*)         APP_ID="${1#*=}" ;;
     --start-block=*)    START_BLOCK="${1#*=}" ;;
     --hivemind-app=*)   HIVEMIND_APP="${1#*=}" ;;
+    --hivemind-role=*)  HIVEMIND_ROLE="${1#*=}" ;;
     --help)             print_help; exit 0 ;;
     *) echo "ERROR: '$1' is not a valid option"; print_help; exit 1 ;;
   esac
@@ -78,7 +88,8 @@ psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "CREATE SCHEMA IF NOT EXISTS ${SCHEMA};"
 
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
-  -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET custom.start_block = '$START_BLOCK'; SET custom.version = '$VERSION'; SET custom.hivemind_app = '$HIVEMIND_APP'; SET SEARCH_PATH TO ${SCHEMA};" \
-  -f "$SRCPATH/db/lite_social.sql"
+  -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET custom.start_block = '$START_BLOCK'; SET custom.version = '$VERSION'; SET custom.hivemind_app = '$HIVEMIND_APP'; SET custom.hivemind_role = '$HIVEMIND_ROLE'; SET SEARCH_PATH TO ${SCHEMA};" \
+  -f "$SRCPATH/db/lite_social.sql" \
+  -f "$SRCPATH/db/lite_wrapper.sql"
 
 echo "lite_social installed."

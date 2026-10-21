@@ -7,7 +7,8 @@ community / role / post tables the app reads; there is no synced hivemind in CI)
 fills the stand-in: the L1 accounts it creates on the testnet (with ids), community
 hive-100001 (mod1 a mod, member1 a member, admin1 an admin) and three L1 posts by
 initminer (a root post, a reply, a deleted root post). Through lite_posts, alice attests
-a root post and a reply that the gate gate1 posted for it.
+a root post and a reply that the gate gate1 posted for it, and bob a root post that gate2
+posted for him.
 
 Scenarios, each phase followed by the exact contents of every lite_social table and the
 receipts (status and message of every L2 tx, in order):
@@ -36,6 +37,18 @@ receipts (status and message of every L2 tx, in order):
              before lite_social processes any of their blocks and processed as ONE range
              (the context given a batching stage, as lite_posts' phase 6 does): the same
              outcome as block by block.
+  serving  : the lite.* social methods through lite_posts.intercept, over the stand-in's
+             canned posts, feed cache, follow tables, subscriptions and roles (bob unmutes
+             alice, mod1 mutes alice in hive-100001 first): alice's blog (own roots +
+             reblog, cursor) and feed (an L1 post from the feed cache, bob's attested root,
+             bob's reblog, cursor, the one-month window), initminer's feed (hivemind's +
+             alice's attested root, a lite cursor), followers / following / counts of alice
+             and initminer for every type, subscribers / subscriptions / get_community /
+             roles, get_profile, tag=my, the community mute (gray + hide + reason 16 in that
+             community only); then alice mutes bob and bob mutes initminer: alice as observer
+             loses both in get_discussion / get_ranked_posts / her feed. get_info, a
+             lite_posts reinstall, install_app.sh --hivemind-role (a fresh connection as the
+             role), and no unbounded hafd.blocks scan behind the block times served.
 
 Env (run_e2e_test.sh copies this file into the HAF tree, so paths come from the
 environment): LITE_SOCIAL_DIR, LITE_POSTS_DIR, LITE_ACCOUNT_DIR, L2_FRAMEWORK_DIR, and the
@@ -47,6 +60,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -54,9 +68,11 @@ from collections import Counter
 from pathlib import Path
 
 import psycopg
+import pytest
 import rfc8785
 import test_tools as tt
 from schemas.operations.custom_json_operation import CustomJsonOperation
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.sql import text
 
 from haf_local_tools.haf_node.monolithic_workaround import apply_block_log_type_to_monolithic_workaround
@@ -78,11 +94,13 @@ STUB_SQL = REPO_ROOT / "tests" / "sql" / "hivemind_app_stub.sql"
 
 COMMUNITY = "hive-100001"
 # hivemind ids of the L1 accounts in the stand-in (hive_accounts), and their community roles
-HIVE_ACCOUNT_IDS = {"initminer": 1, "mod1": 2, "member1": 3, "admin1": 4, "gate1": 5}
+HIVE_ACCOUNT_IDS = {"initminer": 1, "mod1": 2, "member1": 3, "admin1": 4, "gate1": 5, "gate2": 6}
 COMMUNITY_ROLES = {"mod1": 4, "member1": 2, "admin1": 6}
 # hivemind posts in the stand-in: permlink -> (id, depth, counter_deleted), all by initminer
 L1_POSTS = {"l1-root": (1, 0, 0), "l1-reply": (2, 1, 0), "l1-deleted": (3, 0, 1)}
 TITLE, BODY, TAGS = "t", "b", ["test"]
+HIVEMIND_ROLE = "lite_social_hm_test"
+MUTED_LITE_COMMUNITY = 16   # lite_social's muted_reasons code (db/lite_wrapper.sql)
 
 # every lite_social table with its columns (block_num last)
 TABLES = {
@@ -317,6 +335,79 @@ def attested_current(session, l1_author: str, permlink: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# serving (db/lite_wrapper.sql through lite_posts.intercept)
+# --------------------------------------------------------------------------- #
+def canned(author: str, permlink: str, parent: str = "/test", community: str | None = None) -> dict:
+    """A hivemind post object as the stand-in serves it (lite_posts' stub shape)."""
+    parent_author, parent_permlink = parent.split("/")
+    post = {"author": author, "permlink": permlink, "parent_author": parent_author,
+            "parent_permlink": parent_permlink, "body": f"body of {permlink}", "url": f"/test/@{author}/{permlink}",
+            "author_reputation": 50, "stats": {"gray": False, "hide": False}, "replies": []}
+    return post if community is None else {**post, "community": community}
+
+
+def native(post: dict, did: str) -> dict:
+    """lite_posts' native rendering of an attested post."""
+    return {**post, "author": did, "author_reputation": 25, "stats": {"gray": False, "hide": False}}
+
+
+def hidden(post: dict) -> dict:
+    """Marked by the lite community moderation."""
+    return {**post, "stats": {**post["stats"], "gray": True, "hide": True, "muted_reasons": [MUTED_LITE_COMMUNITY]}}
+
+
+def add_canned(session, rows: list[tuple[str, bool, dict]]) -> None:
+    """Canned posts in `ord` order: (get_discussion root, listed by ranked posts, post)."""
+    for ord_, (root, ranked, post) in enumerate(rows, start=1):
+        session.execute(text("SELECT hivemind_endpoints.stub_add_post(:o, :r, :k, CAST(:p AS jsonb))"),
+                        {"o": ord_, "r": root, "k": ranked, "p": json.dumps(post)})
+    session.commit()
+
+
+def intercept(session, method: str, params, api: str = "lite"):
+    res = session.execute(text("SELECT lite_posts.intercept(:a, :m, CAST(:p AS jsonb))::text"),
+                          {"a": api, "m": method, "p": json.dumps(params)}).scalar()
+    return None if res is None else json.loads(res)
+
+
+def intercept_error(session, method: str, params) -> dict:
+    """The JSON-RPC error object the intercept raises."""
+    with pytest.raises(DBAPIError) as err:
+        intercept(session, method, params)
+    session.rollback()
+    return json.loads(err.value.orig.diag.message_primary)
+
+
+def sql_json(session, query: str, params: dict | None = None):
+    return json.loads(session.execute(text(f"SELECT ({query})::text"), params or {}).scalar())
+
+
+def keys(posts: list[dict]) -> list[tuple[str, str]]:
+    return [(p["author"], p["permlink"]) for p in posts]
+
+
+def unbounded_block_scans(session, query: str, params: dict) -> list[dict]:
+    """The scans of HAF's block tables in the query's plan with no equality on `num` (as
+    lite_posts' guard): a join on a block view walks hafd.blocks up to the context bound."""
+    plan = session.execute(text(f"EXPLAIN (VERBOSE, FORMAT JSON) {query}"), params).scalar()
+    plan = json.loads(plan) if isinstance(plan, str) else plan
+    found, todo = [], [plan[0]["Plan"]]
+    while todo:
+        node = todo.pop()
+        todo.extend(node.get("Plans", []))
+        if node.get("Schema") == "hafd" and node.get("Relation Name") in ("blocks", "blocks_reversible"):
+            conds = " ".join(node.get(k, "") for k in ("Index Cond", "Recheck Cond", "Filter"))
+            if not re.search(r"\bnum = ", conds):
+                found.append({k: node.get(k) for k in ("Node Type", "Relation Name", "Index Cond", "Filter")})
+    return found
+
+
+def block_time(session, block: int) -> str:
+    return session.execute(text("SELECT to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS')"
+                                " FROM lite_social.blocks_view WHERE num = :b"), {"b": block}).scalar()
+
+
+# --------------------------------------------------------------------------- #
 # phases: the L2 txs of one phase and the receipt each must get
 # --------------------------------------------------------------------------- #
 APPLIED = ("applied", None)
@@ -400,12 +491,13 @@ def test_lite_social(haf_node, record_property):
     # attested root post and reply.
     # ===================================================================== #
     l1_owner = tt.Account("gate1", secret="owner")
-    post_key = {name: tt.Account(name, secret="posting") for name in ("gate1", "mod1", "member1", "admin1")}
+    post_key = {name: tt.Account(name, secret="posting") for name in ("gate1", "gate2", "mod1", "member1", "admin1")}
     for name, key in post_key.items():
         wallet.api.create_account_with_keys("initminer", name, "{}", l1_owner.public_key, l1_owner.public_key,
                                             key.public_key, l1_owner.public_key)
         wallet.api.import_key(key.private_key)
-    wallet.api.transfer_to_vesting("initminer", "gate1", tt.Asset.Test(100))   # RC for its comments
+    for gate in ("gate1", "gate2"):
+        wallet.api.transfer_to_vesting("initminer", gate, tt.Asset.Test(100))   # RC for its comments
     # initminer signs L2 ops with a posting key of its own the test holds
     post_key["initminer"] = tt.Account("initminer", secret="posting")
     wallet.api.update_account_auth_key("initminer", "posting", post_key["initminer"].public_key, 1)
@@ -419,26 +511,34 @@ def test_lite_social(haf_node, record_property):
                                                            authority([posting.public_key]))], exp))
         post_key[name] = posting
     key = {name: k.public_key for name, k in post_key.items()}
-    broadcast(LP, signed_tx(session, sign, LP, [{"method": "register_gate", "args": {"account": "gate1"}}],
-                            exp, [key["gate1"]]))
+    for gate in ("gate1", "gate2"):
+        broadcast(LP, signed_tx(session, sign, LP, [{"method": "register_gate", "args": {"account": gate}}],
+                                exp, [key[gate]]))
     drive()
 
-    # gate1 posts for alice: a root post, then (past the 3 s reply interval) a reply to it
-    marker = json.dumps({LP: {"attester": "alice", "alg": "lite-comment-v1"}, "tags": TAGS})
-    wallet.api.post_comment("gate1", "lite-root", "", "test", TITLE, BODY, marker)
+    # gate1 posts for alice: a root post, then (past the 3 s reply interval) a reply to it;
+    # gate2 a root post for bob (one root post per author per 5 min on L1)
+    def marker(attester: str) -> str:
+        return json.dumps({LP: {"attester": attester, "alg": "lite-comment-v1"}, "tags": TAGS})
+
+    wallet.api.post_comment("gate1", "lite-root", "", "test", TITLE, BODY, marker("alice"))
+    wallet.api.post_comment("gate2", "bob-root", "", "test", TITLE, BODY, marker("bob"))
     init_node.wait_number_of_blocks(2)
-    wallet.api.post_comment("gate1", "lite-reply", "gate1", "lite-root", TITLE, BODY, marker)
+    wallet.api.post_comment("gate1", "lite-reply", "gate1", "lite-root", TITLE, BODY, marker("alice"))
     drive()
     exp = future_iso(init_node)
-    for permlink, (parent_author, parent_permlink) in (("lite-root", ("", "test")),
-                                                       ("lite-reply", ("gate1", "lite-root"))):
+    for author, gate, permlink, (parent_author, parent_permlink) in (
+            ("alice", "gate1", "lite-root", ("", "test")),
+            ("alice", "gate1", "lite-reply", ("gate1", "lite-root")),
+            ("bob", "gate2", "bob-root", ("", "test"))):
         broadcast(LP, signed_tx(session, sign, LP, [{"method": "attest_post", "args": {
-            "author": "alice", "l1_author": "gate1", "permlink": permlink,
+            "author": author, "l1_author": gate, "permlink": permlink,
             "content_hash": content_hash(session, parent_author, parent_permlink),
-            "content_alg": "lite-comment-v1"}}], exp, [key["alice"]]))
+            "content_alg": "lite-comment-v1"}}], exp, [key[author]]))
     h0 = drive()
     assert lite_account_registered(session, "alice") and lite_account_registered(session, "bob")
     assert attested_current(session, "gate1", "lite-root") and attested_current(session, "gate1", "lite-reply")
+    assert attested_current(session, "gate2", "bob-root")
     assert receipts(session, 0) == []
     state: dict[str, set[tuple]] = {}
     assert_tables(session, state)
@@ -681,3 +781,265 @@ def test_lite_social(haf_node, record_property):
     assert_tables(session, state)
 
     record_property("lite_social_head", h5)
+
+    serve(session, haf_node, phase, drive, state, key, h5)
+
+
+def serve(session, haf_node, phase, drive, state: dict[str, set[tuple]], key: dict[str, str], h5: int) -> None:
+    """Phases 6 and 7: the social graph through lite_posts' `lite.*` seam."""
+    alice, bob, im, mod1 = lite("alice"), lite("bob"), hive("initminer"), hive("mod1")
+    url = haf_node.database_url
+
+    # ===================================================================== #
+    # Phase 6 -- serving. bob unmutes alice (alice follows bob's mute list), mod1 mutes alice
+    # in the community; the stand-in gets hivemind's side: canned posts, feed cache, follows.
+    # ===================================================================== #
+    p = phase()
+    p.add("um-ba", op("unmute", bob, target=alice), key["bob"])
+    p.add("sr-alice-muted", op("community_set_role", mod1, community=COMMUNITY, target=alice, role="muted"),
+          key["mod1"])
+    p.broadcast()
+    h6 = drive()
+    b = p.check(h5)
+    state["mutes"] = set()
+    state["community_roles"] = {(COMMUNITY, alice, -2, mod1, b["sr-alice-muted"])}
+    assert_tables(session, state)
+
+    bob_root = canned("gate2", "bob-root", community=COMMUNITY)
+    im_reply = canned("initminer", "im-reply", "gate2/bob-root", COMMUNITY)
+    m_reply = canned("mod1", "m-reply", "gate2/bob-root", COMMUNITY)
+    lite_root = canned("gate1", "lite-root", community=COMMUNITY)
+    l1_new, m_post, m_old, l1_old = (canned("initminer", "l1-new"), canned("mod1", "m-post"),
+                                     canned("mod1", "m-old"), canned("initminer", "l1-old"))
+    l1_root = canned("initminer", "l1-root", community=COMMUNITY)
+    add_canned(session, [("gate2/bob-root", True, bob_root), ("gate2/bob-root", False, im_reply),
+                         ("gate2/bob-root", False, m_reply), ("gate1/lite-root", True, lite_root),
+                         ("initminer/l1-new", True, l1_new), ("mod1/m-post", True, m_post),
+                         ("mod1/m-old", True, m_old), ("initminer/l1-old", True, l1_old),
+                         ("initminer/l1-root", True, l1_root)])
+    ids = {"im": HIVE_ACCOUNT_IDS["initminer"], "mod1": HIVE_ACCOUNT_IDS["mod1"],
+           "member1": HIVE_ACCOUNT_IDS["member1"], "admin1": HIVE_ACCOUNT_IDS["admin1"]}
+    for sql, args in (
+        # post id = 1000 - ord: l1-new 995, m-post 994, m-old 993, l1-old 992
+        ("INSERT INTO hivemind_app.hive_feed_cache (post_id, account_id, block_num) VALUES"
+         " (995, :im, :h), (992, :im, 1), (994, :mod1, :h), (993, :mod1, 2)", {"h": h6}),
+        ("INSERT INTO hivemind_app.follows (follower, following) VALUES (:im, :mod1), (:mod1, :im)", {}),
+        ("UPDATE hivemind_app.hive_accounts SET followers = 1, following = 1 WHERE id = :im", {}),
+        ("INSERT INTO hivemind_app.muted (follower, following) VALUES (:im, :member1)", {}),
+        ("INSERT INTO hivemind_app.blacklisted (follower, following) VALUES (:admin1, :im)", {}),
+        ("INSERT INTO hivemind_app.follow_blacklisted (follower, following) VALUES (:member1, :im)", {}),
+        ("INSERT INTO hivemind_app.follow_muted (follower, following) VALUES (:im, :admin1)", {}),
+        ("INSERT INTO hivemind_app.hive_subscriptions (account_id, community_id, created_at)"
+         " VALUES (:member1, 1, '2026-01-01')", {}),
+        ("UPDATE hivemind_app.hive_communities SET title = 'Test community' WHERE id = 1", {}),
+    ):
+        session.execute(text(sql), {**ids, **args})
+    session.commit()
+    alice_root = hidden(native(lite_root, alice))   # alice is muted in the community, the post too
+    bob_post = native(bob_root, bob)
+
+    # blog: alice's attested root (at its attestation) and her later reblog of initminer's post
+    blog = {"sort": "blog", "account": alice}
+    reblog = {**l1_root, "reblogged_by": [alice]}
+    assert intercept(session, "get_account_posts", blog) == [reblog, alice_root]
+    assert intercept(session, "get_account_posts", {**blog, "limit": 1}) == [reblog]
+    assert intercept(session, "get_account_posts",
+                     {**blog, "start_author": "initminer", "start_permlink": "l1-root"}) == [alice_root]
+    assert intercept(session, "get_account_posts", {**blog, "start_author": alice, "start_permlink": "lite-root"}) == []
+    assert [p_["body"] for p_ in intercept(session, "get_account_posts", {**blog, "truncate_body": 2})] == ["bo", "bo"]
+
+    # feed: initminer's feed cache (did:hive), bob's attested root and bob's reblog of alice's post
+    feed = {"sort": "feed", "account": alice}
+    want = [l1_new, {**alice_root, "reblogged_by": [bob]}, bob_post, l1_old]
+    assert intercept(session, "get_account_posts", feed) == want
+    assert intercept(session, "get_account_posts", {**feed, "limit": 2}) == want[:2]
+    assert intercept(session, "get_account_posts",
+                     {**feed, "limit": 2, "start_author": alice, "start_permlink": "lite-root"}) == want[2:]
+    # the one-month window: hivemind's head moved so the cut-off is block 1
+    session.execute(text("INSERT INTO hivemind_app.stub_head VALUES (1 + 864000)"))
+    session.commit()
+    assert intercept(session, "get_account_posts", feed) == want[:3]
+    assert keys(intercept(session, "get_account_posts", {"sort": "feed", "account": "initminer"})) == \
+        [("mod1", "m-post"), (alice, "lite-root"), ("mod1", "m-old")]
+    session.execute(text("DELETE FROM hivemind_app.stub_head"))
+    session.commit()
+    for bad, message in (({"include_own": True}, "got an unexpected keyword argument 'include_own'"),
+                         ({"account": "did:lite:nobody"}, "Account did:lite:nobody does not exist")):
+        assert intercept_error(session, "get_account_posts", {**feed, **bad})["message"] == "Assert Exception:" + message
+
+    # an L1 account's feed: hivemind's (mod1's posts) + the attested root of alice, whom
+    # initminer follows through lite_social; a cursor on the lite row pages hivemind too
+    im_feed = {"sort": "feed", "account": "initminer"}
+    want = [m_post, alice_root, m_old]
+    assert intercept(session, "get_account_posts", im_feed) == want
+    assert intercept(session, "get_account_posts", {**im_feed, "limit": 1}) == want[:1]
+    assert intercept(session, "get_account_posts",
+                     {**im_feed, "limit": 1, "start_author": "mod1", "start_permlink": "m-post"}) == want[1:2]
+    assert intercept(session, "get_account_posts",
+                     {**im_feed, "start_author": alice, "start_permlink": "lite-root"}) == want[2:]
+    assert sql_json(session, "hivemind_endpoints.bridge_api_get_account_posts(CAST(:p AS jsonb))",
+                    {"p": json.dumps(im_feed)}) == [m_post, m_old]   # hivemind's own feed
+
+    # follow lists, every type; a DID's from lite_social only, an L1 account's merged
+    def rows(account: str, others: list[str], type_: str, followers: bool) -> list[dict]:
+        return [{"follower": o, "following": account, "what": [type_]} if followers
+                else {"follower": account, "following": o, "what": [type_]} for o in others]
+
+    expected = {
+        alice: {"blog": ([im], [im, bob]), "ignore": ([], []), "blacklisted": ([mod1], [bob]),
+                "follow_blacklist": ([mod1], [mod1]), "follow_muted": ([], [bob])},
+        "initminer": {"blog": ([alice, bob, "mod1"], [alice, "mod1"]), "ignore": ([], ["member1"]),
+                      "blacklisted": (["admin1"], []), "follow_blacklist": (["member1"], []),
+                      "follow_muted": ([], ["admin1"])},
+    }
+    for account, by_type in expected.items():
+        for type_, (followers, following) in by_type.items():
+            args = {"account": account, "type": type_}
+            assert intercept(session, "get_followers", args) == rows(account, followers, type_, True), (account, type_)
+            assert intercept(session, "get_following", args) == rows(account, following, type_, False), (account, type_)
+    # paging across names and DIDs, a DID `start` too, and the positional form
+    assert intercept(session, "get_followers", {"account": "initminer", "limit": 2}) == \
+        rows("initminer", [alice, bob], "blog", True)
+    assert intercept(session, "get_followers", {"account": "initminer", "start": bob}) == \
+        rows("initminer", ["mod1"], "blog", True)
+    assert intercept(session, "get_followers", ["initminer", "", "blog", 1]) == rows("initminer", [alice], "blog", True)
+    assert intercept(session, "get_following", {"account": alice, "start": im}) == rows(alice, [bob], "blog", False)
+    assert intercept_error(session, "get_followers", {"account": alice, "type": "bad"})["message"] == \
+        "Assert Exception:Unsupported follow type, valid types: blog, ignore, blacklisted, follow_blacklist, follow_muted"
+    assert intercept_error(session, "get_following", {"account": alice, "x": 1})["message"] == \
+        "Assert Exception:got an unexpected keyword argument 'x'"
+    assert intercept(session, "get_follow_count", {"account": alice}) == \
+        {"account": alice, "follower_count": 1, "following_count": 2}
+    assert intercept(session, "get_follow_count", {"account": "initminer"}) == \
+        {"account": "initminer", "follower_count": 1 + 2, "following_count": 1 + 1}
+
+    # communities: hivemind's member1 and the lite subscribers / roles
+    subs = {d: blk for d, _, blk in state["subscriptions"]}
+    assert intercept(session, "list_subscribers", {"community": COMMUNITY}) == [
+        [alice, "muted", None, block_time(session, subs[alice])],
+        [bob, "guest", None, block_time(session, subs[bob])],
+        ["member1", "member", "", "2026-01-01T00:00:00"]]
+    assert intercept(session, "list_subscribers", {"community": COMMUNITY, "last": alice, "limit": 1}) == \
+        [[bob, "guest", None, block_time(session, subs[bob])]]
+    assert intercept(session, "list_subscribers", {"community": COMMUNITY, "last": bob}) == \
+        [["member1", "member", "", "2026-01-01T00:00:00"]]
+    assert intercept(session, "list_all_subscriptions", {"account": alice}) == \
+        [[COMMUNITY, "Test community", "muted", ""]]
+    stock_community = sql_json(session, "hivemind_endpoints.bridge_api_get_community(CAST(:p AS jsonb))",
+                               {"p": json.dumps({"name": COMMUNITY})})
+    assert intercept(session, "get_community", {"name": COMMUNITY, "observer": alice}) == \
+        {**stock_community, "context": {"role": "muted", "subscribed": True, "title": ""}}
+    assert intercept(session, "get_community", {"name": COMMUNITY, "observer": "member1"})["context"] == \
+        {"role": "member", "subscribed": True, "title": ""}
+    roles = [["admin1", "admin", ""], ["mod1", "mod", ""], ["member1", "member", ""], [alice, "muted", ""]]
+    assert intercept(session, "list_community_roles", {"community": COMMUNITY}) == roles
+    assert intercept(session, "list_community_roles", {"community": COMMUNITY, "limit": 2}) == roles[:2]
+    assert intercept(session, "list_community_roles", {"community": COMMUNITY, "last": "member1"}) == roles[3:]
+    assert intercept(session, "list_community_roles", {"community": COMMUNITY, "last": alice}) == []
+    assert intercept_error(session, "list_community_roles", {"community": COMMUNITY, "last": bob})["message"] == \
+        "Assert Exception:invalid last"
+
+    # profile: lite_posts' object, the set_profile metadata and the lite follow stats
+    base = sql_json(session, "lite_posts.get_profile(CAST(:p AS jsonb))", {"p": json.dumps({"account": alice})})
+    assert intercept(session, "get_profile", {"account": alice}) == \
+        {**base, "metadata": {"profile": {"name": "Alice2"}}, "stats": {**base["stats"], "followers": 1, "following": 2}}
+    assert intercept(session, "get_profile", {"account": "initminer"}) == \
+        sql_json(session, "lite_posts.get_profile(CAST(:p AS jsonb))", {"p": json.dumps({"account": "initminer"})})
+
+    # tag=my: the live root posts of the communities alice subscribes to, newest first
+    my = {"sort": "created", "tag": "my", "observer": alice}
+    assert intercept(session, "get_ranked_posts", my) == [bob_post, alice_root, l1_root]
+    assert intercept(session, "get_ranked_posts",
+                     {**my, "limit": 1, "start_author": bob, "start_permlink": "bob-root"}) == [alice_root]
+    assert intercept_error(session, "get_ranked_posts", {**my, "sort": "muted"})["message"] == \
+        "Assert Exception:Unsupported sort for a lite observer's communities, valid sorts: trending, hot, created, payout"
+
+    # the community mute is the community's: bob's post there and alice's post elsewhere are not marked
+    assert intercept(session, "get_ranked_posts", {"sort": "created"}) == \
+        [bob_post, alice_root, l1_new, m_post, m_old, l1_old, l1_root]
+    session.execute(text("UPDATE hivemind_endpoints.stub_posts SET post = post - 'community'"
+                         " WHERE post->>'permlink' = 'lite-root'"))
+    session.commit()
+    assert intercept(session, "get_post", {"author": alice, "permlink": "lite-root"}) == \
+        native({k: v for k, v in lite_root.items() if k != "community"}, alice)
+    session.execute(text("UPDATE hivemind_endpoints.stub_posts SET post = post || CAST(:c AS jsonb)"
+                         " WHERE post->>'permlink' = 'lite-root'"), {"c": json.dumps({"community": COMMUNITY})})
+    session.commit()
+    assert intercept(session, "get_post", {"author": alice, "permlink": "lite-root"}) == alice_root
+
+    # ===================================================================== #
+    # Phase 7 -- a DID observer: alice mutes bob (and so unfollows him); bob mutes initminer,
+    # and alice follows bob's mute list.
+    # ===================================================================== #
+    p = phase()
+    p.add("m-ab", op("mute", alice, target=bob), key["alice"])
+    p.add("m-bi", op("mute", bob, target=im), key["bob"])
+    p.broadcast()
+    drive()
+    b = p.check(h6)
+    state["follows"] = {r for r in state["follows"] if r[:2] not in ((alice, bob), (bob, im))}
+    state["mutes"] = {(alice, bob, b["m-ab"]), (bob, im, b["m-bi"])}
+    assert_tables(session, state)
+
+    seen_by_alice = {"observer": alice}
+    assert intercept(session, "get_ranked_posts", {"sort": "created", **seen_by_alice}) == [alice_root, m_post, m_old]
+    thread = {"author": "gate2", "permlink": "bob-root"}
+    assert intercept(session, "get_discussion", thread) == {
+        f"{bob}/bob-root": bob_post, "initminer/im-reply": {**im_reply, "parent_author": bob},
+        "mod1/m-reply": {**m_reply, "parent_author": bob}}
+    assert intercept(session, "get_discussion", {**thread, **seen_by_alice}) == \
+        {"mod1/m-reply": {**m_reply, "parent_author": bob}}
+    assert intercept(session, "get_post", {**thread, **seen_by_alice})["stats"] == {"gray": True, "hide": False}
+    assert intercept(session, "get_account_posts", feed) == []   # bob unfollowed, initminer muted through bob's list
+    assert intercept(session, "get_followers", {"account": bob, "type": "ignore"}) == rows(bob, [alice], "ignore", True)
+    assert intercept(session, "get_followers", {"account": "initminer", "type": "ignore"}) == \
+        rows("initminer", [bob], "ignore", True)
+    assert intercept(session, "get_follow_count", {"account": alice}) == \
+        {"account": alice, "follower_count": 1, "following_count": 1}
+
+    # get_info: lite_posts' probe lists the social methods and apps.social
+    info = intercept(session, "get_info", {})
+    assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts", "get_profile",
+                               "get_followers", "get_following", "get_follow_count", "list_subscribers",
+                               "list_all_subscriptions", "get_community", "list_community_roles"], info
+    assert info["apps"] == {"posts": LP, "social": LS}, info
+    version = session.execute(text("SELECT value FROM lite_social.app_config WHERE key = 'version'")).scalar()
+    assert info["extensions"] == [{"schema": "lite_social", "version": version}], info
+    # not ours: NULL, before any table is read
+    assert session.execute(text("SELECT lite_social.intercept('bridge', 'get_post', '{}') IS NULL")).scalar()
+    assert session.execute(text("SELECT lite_social.intercept('lite', 'get_info', '{}') IS NULL")).scalar()
+
+    # a lite_posts reinstall rebuilds its dispatcher with lite_social still in it
+    subprocess.run([str(LITE_POSTS_DIR / "scripts" / "install_app.sh"), f"--postgres-url={url}", f"--app-id={LP}"],
+                   check=True)
+    assert intercept(session, "get_follow_count", {"account": alice}) == \
+        {"account": alice, "follower_count": 1, "following_count": 1}
+    assert intercept(session, "get_info", {})["apps"] == {"posts": LP, "social": LS}
+
+    # --hivemind-role: a fresh connection as the role serves the social methods
+    subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-c", f"CREATE ROLE {HIVEMIND_ROLE} NOLOGIN"], check=True)
+    for d, app_id in ((LITE_POSTS_DIR, LP), (REPO_ROOT, LS)):
+        subprocess.run([str(d / "scripts" / "install_app.sh"), f"--postgres-url={url}", f"--app-id={app_id}",
+                        f"--hivemind-role={HIVEMIND_ROLE}"], check=True)
+    missing = subprocess.run([str(REPO_ROOT / "scripts" / "install_app.sh"), f"--postgres-url={url}", f"--app-id={LS}",
+                              "--hivemind-role=no_such_role"], capture_output=True, text=True, check=True)
+    assert "role no_such_role does not exist: no lite_social grants" in missing.stderr, missing.stderr
+    calls = [("get_followers", {"account": alice}), ("list_subscribers", {"community": COMMUNITY}),
+             ("get_account_posts", blog), ("get_profile", {"account": alice}),
+             ("get_ranked_posts", {"sort": "created", **seen_by_alice})]
+    as_role = subprocess.run(
+        ["psql", url, "-v", "ON_ERROR_STOP=on", "-qtA", "-c",
+         f"SET ROLE {HIVEMIND_ROLE};\n" + "\n".join(
+             f"SELECT lite_posts.intercept('lite', '{m}', '{json.dumps(a)}')::text;" for m, a in calls)],
+        capture_output=True, text=True, check=True).stdout.splitlines()
+    assert [json.loads(line) for line in as_role] == [intercept(session, m, a) for m, a in calls], as_role
+
+    # block times are point reads on the block views (on mainnet anything else walks hafd.blocks)
+    for query, params in (
+        ("SELECT created_at FROM lite_social.subscription_times WHERE did = :d AND community = :c",
+         {"d": alice, "c": COMMUNITY}),
+        ("SELECT st.created_at FROM lite_social.subscriptions s JOIN lite_social.subscription_times st"
+         " ON st.did = s.did AND st.community = s.community WHERE s.community = :c", {"c": COMMUNITY}),
+        ("SELECT EXISTS (SELECT 1 FROM lite_posts.lite_profiles lp WHERE lp.name = :n)", {"n": "alice"}),
+    ):
+        assert unbounded_block_scans(session, query, params) == [], query

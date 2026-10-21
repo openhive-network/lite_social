@@ -106,7 +106,9 @@ and roles for N are committed. hivemind reports its committed block through
 #       --start-block=NUMBER|head (first block to scan; only for a fresh deployment or a new
 #       namespace -- earlier blocks are never processed) and
 #       --hivemind-app=NAME (hivemind's registry name, default hivemind_app; EMPTY drops the
-#       dependency: for a database without hivemind, tests only)
+#       dependency: for a database without hivemind, tests only) and
+#       --hivemind-role=NAME (grant hivemind's PostgREST role what the lite.* social methods
+#       reach in lite_social; a role that does not exist is skipped with a warning)
 ```
 
 Install **after** hivemind: without `hivemind_app` in `hafd.applications` the install
@@ -115,6 +117,63 @@ refuses and says so. Then run the loop (the usual HAF app pattern):
 ```sql
 CALL lite_social.main('lite_social');
 ```
+
+The install also applies `db/lite_wrapper.sql` and registers lite_social with lite_posts'
+serving seam (`lite_posts.register_intercept_extension('lite_social', 'intercept',
+'extension_info', 100)`; idempotent, a reinstall re-registers). Give lite_posts' install the
+same `--hivemind-role`.
+
+## Serving seam
+
+lite_social serves through lite_posts' `lite.*` family: lite_posts' dispatcher calls
+`lite_social.intercept(api, method, params)` first, which answers only `lite.*` and only
+the methods below (anything else is NULL without a table read, and lite_posts' own dispatch
+runs). Results are hivemind-shaped; parameters are validated with hivemind's
+`hivemind_postgrest_utilities` helpers, DIDs kept out of hivemind's account validation.
+`lite.get_info` lists the methods and `apps.social` (the custom_json id), and the version
+under `extensions`.
+
+| Method | Served |
+|---|---|
+| `get_account_posts` `sort=blog`, `account=did:lite:…` | the author's current attested root posts (at their attestation block) and its reblogs (at the reblog's block), newest by block first; reblogs carry `reblogged_by: [did]`; posts rendered native by lite_posts; cursor `start_author`/`start_permlink` (a DID for an attested post), `limit`, `truncate_body` as lite_posts' lite account listing |
+| `get_account_posts` `sort=feed`, `account=did:lite:…` | the feed, below; the DID is the observer |
+| `get_account_posts` `sort=feed`, `account=<L1>` | hivemind's feed merged with the current attested root posts of the lite accounts the L1 account follows here (`did:hive:<name>` follower rows), by block |
+| `get_followers` / `get_following` (`account`, `start`, `type`, `limit`) | `type` blog (follows), ignore (mutes), blacklisted, follow_blacklist, follow_muted. A DID's lists from lite_social alone, every name a DID; an L1 account's are hivemind's (its stock call for blog / ignore, its tables for the others) merged with the lite rows toward / from it, by name |
+| `get_follow_count` | a DID: its lite counts; an L1 account: hivemind's plus its lite follows |
+| `list_subscribers` | hivemind's subscribers plus the community's lite subscribers, with their lite role (`guest` when none) |
+| `list_all_subscriptions` (`account=did:lite:…`) | its subscriptions, hivemind's `[name, title, role, role title]` rows |
+| `get_community` (`observer=did:lite:…`) | hivemind's community with `context.role` / `context.subscribed` from lite_social |
+| `list_community_roles` | hivemind's roles plus the community's lite roles |
+| `get_profile` (`account=did:lite:…`) | lite_posts' profile with `metadata.profile` = the account's `set_profile` (when set) and `stats.followers` / `stats.following` from lite_social |
+| `get_ranked_posts` `tag=my`, `observer=did:lite:…` | hivemind's observer-communities selection over the DID's subscriptions (sorts created, trending, hot, payout) |
+| `get_discussion`, `get_post`, `get_ranked_posts`, `get_account_posts` (otherwise) | lite_posts' own native result, through the visibility rule |
+
+**Feed.** hivemind's feed query with lite_social's follows in place of hivemind's:
+`hive_feed_cache` rows of the L1 accounts the DID follows, the current attested root posts
+of the lite accounts it follows (at their attestation block) and the reblogs of every
+identity it follows, one entry per post at its earliest block, newest first; `reblogged_by`
+names the followed identities that put a post there other than its author. The window is
+hivemind's one month: entries newer than `hivemind_app.block_before_head('1 month')`.
+Identities the DID mutes contribute nothing. An L1 account's merged feed keys hivemind's
+rows by their feed entry's earliest block; a cursor naming a lite row reaches hivemind as
+the hivemind entry right above it.
+
+**Visibility** (`hidden = hivemind(gateway) OR lite(did)`), one rule
+(`lite_social.visibility`) over every post list served here:
+
+- an observer that is a DID hides the authors it mutes: its `mutes`, plus the mute lists it
+  follows (`follow_muted`: the source's lite mutes and, for an L1 source, hivemind's) — what
+  hivemind's `muted_accounts_by_id_view` gives an L1 observer. Their rows leave lists and
+  discussions (and the `replies` naming them); `get_post` grays the post instead.
+- whatever the observer, a lite author's post listed in a community where the post is in
+  `muted_posts`, or where the author's `community_roles` role is muted (-2), gets
+  `stats.gray = true`, `stats.hide = true` and the lite reason code **16**
+  (`MUTED_LITE_COMMUNITY`) appended to `stats.muted_reasons`. hivemind's codes (0–4) are
+  unchanged.
+
+Block times served (subscription dates) are correlated point reads on the block view
+(`lite_social.subscription_times`); the e2e asserts no plan behind them scans `hafd.blocks`
+without an equality on `num`.
 
 ## Testing
 
@@ -127,7 +186,11 @@ fills the stand-in (L1 accounts, a community with a mod, a member and an admin, 
 registers lite accounts, has a gate post for one and the lite account attest it, then
 sends every op with its rejections, drives all four loops and asserts after every phase
 the exact table contents and every receipt -- block by block and once more in one batched
-range -- and that hivemind's reported completed block caps the loop. There is no synced
+range -- and that hivemind's reported completed block caps the loop. It then serves the
+social graph through lite_posts' seam (the `lite.*` methods above) over canned hivemind
+content: the stand-in also has hivemind's serving side (the `hivemind_endpoints` functions
+and `hivemind_postgrest_utilities` helpers the seam calls, over canned posts as lite_posts'
+test has them, plus the feed cache, follow tables and subscriptions). There is no synced
 hivemind in CI.
 
 It needs a testnet HAF image carrying the l2 crypto C functions and checkouts of the
@@ -154,7 +217,7 @@ Schema `lite_social`, all registered with HAF (a fork undoes them). Identities a
 - `mutes(observer, muted, block_num)` — PK `(observer, muted)`, index on `muted`.
 - `blacklists(observer, target, block_num)` — PK `(observer, target)`, index on `target`.
 - `list_follows(observer, source, kind, block_num)` — `kind` `blacklist` / `muted`: the
-  observer adopts the source's list; PK `(observer, source, kind)`.
+  observer adopts the source's list; PK `(observer, source, kind)`, index on `source`.
 - `reblogs(did, author, permlink, block_num)` — PK `(did, author, permlink)`, index on
   `(author, permlink)`; an attested post under its gate author.
 - `subscriptions(did, community, block_num)` — PK `(did, community)`, index on `community`.
@@ -165,6 +228,8 @@ Schema `lite_social`, all registered with HAF (a fork undoes them). Identities a
   community's mod muted.
 - framework-provided `l2_seen_digests`, `l2_receipts`, `l2_multipart_parts`; and
   `app_config` (install-time configuration, not registered).
+- views for serving: `social_edges(kind, actor, target)` (every edge, `kind` named as the
+  follow-list `type`) and `subscription_times(did, community, created_at)`.
 
 ## Under AIDEV
 
