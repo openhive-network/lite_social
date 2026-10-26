@@ -1,4 +1,4 @@
-"""Testnet integration test for the lite_social app (hive/haf#214 Phase 3).
+"""Testnet integration test for the lite_social app (hive/haf#214 Phases 3 and 4).
 
 Runs against a testnet HAF with the four apps installed in dependency order
 (l2_framework `l2`, lite_account, lite_posts, lite_social) and a stand-in for hivemind
@@ -49,6 +49,19 @@ receipts (status and message of every L2 tx, in order):
              loses both in get_discussion / get_ranked_posts / her feed. get_info, a
              lite_posts reinstall, install_app.sh --hivemind-role (a fresh connection as the
              role), and no unbounded hafd.blocks scan behind the block times served.
+  notify   : notifications (the exact table after each step) and their serving. The earlier
+             phases' follows and reblogs; lite accounts carol, dave, ment01..ment12 and then an
+             L1 account dave; carol follows / reblogs toward alice, bob and the L1 account mod1
+             (unfollow, unreblog and a follow again add nothing). initminer replies to and votes
+             on alice's attested post (score by hivemind's formula over the stand-in's vote
+             state; the gate's own vote and the gate itself get nothing), bob replies through
+             alice's own gate and attests (the source is bob); mentions as @did:lite:<name> and
+             @<name> (not when an L1 account has the name), self, muted sources, 12 mentions in
+             a body. account_notifications for a DID, for the gate (hivemind's answer) and for
+             mod1 (hivemind's canned rows merged by date, last_id paging at every page size,
+             type and min_score), an unvote updating the vote's row; unread_notifications, the
+             set_last_read op (current, future, malformed, L1 actor, an older date);
+             lookup_accounts; the three through the hivemind role.
 
 Env (run_e2e_test.sh copies this file into the HAF tree, so paths come from the
 environment): LITE_SOCIAL_DIR, LITE_POSTS_DIR, LITE_ACCOUNT_DIR, L2_FRAMEWORK_DIR, and the
@@ -65,7 +78,9 @@ import subprocess
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
@@ -73,6 +88,7 @@ import rfc8785
 import test_tools as tt
 from schemas.operations.custom_json_operation import CustomJsonOperation
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
 from haf_local_tools.haf_node.monolithic_workaround import apply_block_log_type_to_monolithic_workaround
@@ -232,14 +248,15 @@ def register_account_op(name: str, owner: dict, posting: dict) -> dict:
     return {"method": "register_account", "args": {"name": name, "owner": owner, "posting": posting}}
 
 
-def content_hash(session, parent_author: str, parent_permlink: str) -> str:
-    """lite_posts' content hash of a gate comment with TITLE / BODY / TAGS."""
+def content_hash(session: Session, parent_author: str, parent_permlink: str, body: str = BODY) -> str:
+    """lite_posts' content hash of a gate comment with TITLE / body / TAGS."""
     content = {"parent_author": parent_author, "parent_permlink": parent_permlink,
-               "title": TITLE, "body": BODY, "tags": TAGS}
-    return session.execute(
+               "title": TITLE, "body": body, "tags": TAGS}
+    digest: str = session.execute(
         text("SELECT encode(hive.l2_transaction_digest(CAST(:c AS jsonb), NULL), 'hex')"),
         {"c": json.dumps(content)},
-    ).scalar()
+    ).scalar_one()
+    return digest
 
 
 def future_iso(node, minutes: int = 30) -> str:
@@ -784,6 +801,19 @@ def test_lite_social(haf_node, record_property):
 
     serve(session, haf_node, phase, drive, state, key, h5)
 
+    def gate_comment(gate: str, permlink: str, parent: str, attester: str, body: str) -> None:
+        parent_author, parent_permlink = parent.split("/")
+        wallet.api.post_comment(gate, permlink, parent_author, parent_permlink, TITLE, body, marker(attester))
+
+    def attest(author: str, gate: str, permlink: str, parent: str, body: str) -> None:
+        parent_author, parent_permlink = parent.split("/")
+        broadcast(LP, signed_tx(session, sign, LP, [{"method": "attest_post", "args": {
+            "author": author, "l1_author": gate, "permlink": permlink,
+            "content_hash": content_hash(session, parent_author, parent_permlink, body),
+            "content_alg": "lite-comment-v1"}}], future_iso(init_node), [key[author]]))
+
+    notifications(session, haf_node, wallet, init_node, phase, drive, key, gate_comment, attest)
+
 
 def serve(session, haf_node, phase, drive, state: dict[str, set[tuple]], key: dict[str, str], h5: int) -> None:
     """Phases 6 and 7: the social graph through lite_posts' `lite.*` seam."""
@@ -1001,7 +1031,8 @@ def serve(session, haf_node, phase, drive, state: dict[str, set[tuple]], key: di
     info = intercept(session, "get_info", {})
     assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts", "get_profile",
                                "get_followers", "get_following", "get_follow_count", "list_subscribers",
-                               "list_all_subscriptions", "get_community", "list_community_roles"], info
+                               "list_all_subscriptions", "get_community", "list_community_roles",
+                               "account_notifications", "unread_notifications", "lookup_accounts"], info
     assert info["apps"] == {"posts": LP, "social": LS}, info
     version = session.execute(text("SELECT value FROM lite_social.app_config WHERE key = 'version'")).scalar()
     assert info["extensions"] == [{"schema": "lite_social", "version": version}], info
@@ -1043,3 +1074,276 @@ def serve(session, haf_node, phase, drive, state: dict[str, set[tuple]], key: di
         ("SELECT EXISTS (SELECT 1 FROM lite_posts.lite_profiles lp WHERE lp.name = :n)", {"n": "alice"}),
     ):
         assert unbounded_block_scans(session, query, params) == [], query
+
+
+
+# hivemind's notification type ids (get_notify_type_names) of the canned hivemind rows
+HM_TYPE_IDS = {"reply": 12, "mention": 16, "vote": 17}
+NOTIFY_MSG = {"reply": "replied to your post", "mention": "mentioned you", "vote": "voted on your post",
+              "follow": "followed you", "reblog": "reblogged your post"}
+
+
+def notification_rows(session: Session) -> set[tuple[Any, ...]]:
+    """The notifications table as (dst, type, src, l1_author, permlink, score); every row's
+    created_at is its block's time."""
+    assert session.execute(text(
+        "SELECT count(*) FROM lite_social.notifications n"
+        " WHERE n.created_at IS DISTINCT FROM lite_social.block_time(n.block_num)")).scalar() == 0
+    return {tuple(r) for r in session.execute(text(
+        "SELECT dst_did, type, src, l1_author, permlink, score FROM lite_social.notifications")).fetchall()}
+
+
+def rendered(session: Session, dst: str, urls: dict[tuple[str, str, str], str],
+             min_score: int = 25) -> list[dict[str, Any]]:
+    """dst's rows of the table as hivemind renders a notification, newest first; `urls` maps
+    (type, src, permlink) to the url expected."""
+    rows = session.execute(text(
+        "SELECT id, type, src, permlink, score, to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS')"
+        " FROM lite_social.notifications WHERE dst_did = :d AND score >= :s ORDER BY id DESC"),
+        {"d": dst, "s": min_score}).fetchall()
+    return [{"id": str(id_), "type": type_, "score": score, "date": date,
+             "msg": f"@{src.removeprefix('did:hive:')} {NOTIFY_MSG[type_]}", "url": urls[(type_, src, permlink)]}
+            for id_, type_, src, permlink, score, date in rows]
+
+
+def add_hivemind_notification(session: Session, account: str, type_: str, score: int, at: str, msg: str) -> None:
+    """A canned hivemind notification of `account`, its id hivemind's for that time and type."""
+    session.execute(text(
+        "INSERT INTO hivemind_endpoints.stub_notifications (id, account, type, score, created_at, msg, url)"
+        " SELECT hivemind_app.notification_id(CAST(:t AS timestamp), :ti, 1), :a, :ty, :s, CAST(:t AS timestamp), :m, :u"),
+        {"t": at, "ti": HM_TYPE_IDS[type_], "a": account, "ty": type_, "s": score, "m": msg, "u": f"@{account}"})
+    session.commit()
+
+
+def page_through(session: Session, params: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+    """account_notifications page by page (`limit` per page, each page's last id the next
+    last_id) until a page comes back empty."""
+    got: list[dict[str, Any]] = []
+    while True:
+        page = intercept(session, "account_notifications",
+                         {**params, "limit": limit, **({"last_id": int(got[-1]["id"])} if got else {})})
+        assert len(page) <= limit, page
+        if not page:
+            return got
+        got += page
+
+
+def notifications(session: Session, haf_node: Any, wallet: tt.Wallet, init_node: tt.InitNode,
+                  phase: Callable[[], Phase], drive: Callable[[], int], key: dict[str, str],
+                  gate_comment: Callable[[str, str, str, str, str], None],
+                  attest: Callable[[str, str, str, str, str], None]) -> None:
+    """Phase 8: notifications, the read marker and lookup_accounts (see the module header)."""
+    alice, bob, carol, dave, im, mod1 = (lite("alice"), lite("bob"), lite("carol"), lite("dave"), hive("initminer"),
+                                         hive("mod1"))
+    ment = [f"ment{i:02d}" for i in range(1, 13)]
+
+    # lite accounts carol (who signs here), dave and ment01..ment12; then an L1 account dave
+    lite_keys = {name: (tt.Account(name, secret="o"), tt.Account(name, secret="p")) for name in ["carol", "dave", *ment]}
+    wallet.api.import_key(lite_keys["carol"][1].private_key)
+    key["carol"] = lite_keys["carol"][1].public_key
+    exp = future_iso(init_node)
+    regs = [CustomJsonOperation(required_auths=[], required_posting_auths=["initminer"], id_=LA, json_=json.dumps(
+                unsigned_tx(LA, [register_account_op(name, authority([owner.public_key]), authority([posting.public_key]))],
+                            exp)))
+            for name, (owner, posting) in lite_keys.items()]
+    for i in range(0, len(regs), 5):
+        wallet.send(regs[i:i + 5], broadcast=True, blocking=True)
+    drive()
+    assert all(lite_account_registered(session, name) for name in lite_keys)
+    wallet.api.create_account("initminer", "dave", "{}")
+    h8 = drive()
+    # the earlier phases' follows and reblogs, by lite and L1 actors alike; a re-follow, a
+    # follow after an unfollow and a reblog of one's own post add nothing
+    rows = {(bob, "follow", alice, "", "", 15), (im, "follow", alice, "", "", 15), (alice, "follow", im, "", "", 15),
+            (alice, "follow", bob, "", "", 15), (im, "follow", bob, "", "", 15),
+            (im, "reblog", alice, "initminer", "l1-root", 15), (im, "reblog", bob, "initminer", "l1-root", 15),
+            (alice, "reblog", bob, "gate1", "lite-root", 15)}
+    assert notification_rows(session) == rows
+
+    # ===================================================================== #
+    # follow and reblog by a lite account, to a lite DID and to an L1 account, in two
+    # blocks; unfollow, unreblog and the follow again add nothing and remove nothing
+    # ===================================================================== #
+    p = phase()
+    p.add("f-ca", op("follow", carol, target=alice), key["carol"])
+    p.add("f-cm", op("follow", carol, target=mod1), key["carol"])
+    p.broadcast()
+    h9 = drive()
+    p.check(h8)
+    p = phase()
+    p.add("r-cb", op("reblog", carol, author="gate2", permlink="bob-root"), key["carol"])
+    p.add("r-cm", op("reblog", carol, author="mod1", permlink="m-post"), key["carol"])
+    p.add("uf-cm", op("unfollow", carol, target=mod1), key["carol"])
+    p.add("ur-cb", op("unreblog", carol, author="gate2", permlink="bob-root"), key["carol"])
+    p.add("f-cm-again", op("follow", carol, target=mod1), key["carol"])
+    p.broadcast()
+    h10 = drive()
+    p.check(h9)
+    rows |= {(alice, "follow", carol, "", "", 15), (mod1, "follow", carol, "", "", 15),
+             (bob, "reblog", carol, "gate2", "bob-root", 15), (mod1, "reblog", carol, "mod1", "m-post", 15)}
+    assert notification_rows(session) == rows
+
+    # ===================================================================== #
+    # replies, mentions and votes: initminer replies to alice's attested root post and
+    # votes on it (hivemind's vote state in the stand-in), the gate votes on it too; bob
+    # replies to it through alice's own gate and attests the reply; initminer's posts
+    # mention lite accounts in every form
+    # ===================================================================== #
+    for sql in ("UPDATE hivemind_app.hive_posts SET payout = 10, abs_rshares = 1e12"
+                " WHERE id = hivemind_postgrest_utilities.find_comment_id('gate1', 'lite-root', True)",
+                "INSERT INTO hivemind_app.hive_votes (post_id, voter_id, rshares)"
+                " VALUES (hivemind_postgrest_utilities.find_comment_id('gate1', 'lite-root', True), :im, 1e10)"):
+        session.execute(text(sql), {"im": HIVE_ACCOUNT_IDS["initminer"]})
+    session.commit()
+    vote_score = 50   # hivemind's formula: 10 / 1e12 * 1000 * 1e10 = 100, three digits -> (3 - 1) * 25
+    bob_body = "thanks @did:lite:bob and @did:lite:alice"   # self, and a recipient who mutes bob
+    meta = json.dumps({"tags": TAGS})
+    wallet.api.post_comment("initminer", "n-root", "", "test", TITLE, "hello @did:lite:alice", meta)
+    gate_comment("gate1", "bob-reply", "gate1/lite-root", "bob", bob_body)
+    init_node.wait_number_of_blocks(2)
+    wallet.api.post_comment("initminer", "n-reply", "gate1", "lite-root", TITLE, BODY, meta)
+    wallet.api.vote("initminer", "gate1", "lite-root", 100)
+    wallet.api.vote("gate1", "gate1", "lite-root", 100)
+    for permlink, body in (
+            ("n-plain", "@carol, @dave, @did:lite:bob (who mutes initminer) and @nobody"),   # dave is an L1 account now
+            ("n-dave", "@did:lite:dave"),
+            ("n-many", " ".join(f"@{m}" if i % 2 else f"@did:lite:{m}" for i, m in enumerate(ment)))):
+        init_node.wait_number_of_blocks(2)
+        wallet.api.post_comment("initminer", permlink, "initminer", "n-root", TITLE, body, meta)
+    attest("bob", "gate1", "bob-reply", "gate1/lite-root", bob_body)
+    drive()
+    assert attested_current(session, "gate1", "bob-reply")
+    rows |= {(alice, "mention", im, "initminer", "n-root", 25), (alice, "reply", bob, "gate1", "bob-reply", 25),
+             (alice, "reply", im, "initminer", "n-reply", 25), (alice, "vote", im, "gate1", "lite-root", vote_score),
+             (carol, "mention", im, "initminer", "n-plain", 25), (dave, "mention", im, "initminer", "n-dave", 25),
+             *((lite(m), "mention", im, "initminer", "n-many", 25) for m in ment[:10])}
+    assert notification_rows(session) == rows   # none to the gate, from the gate or for ment11 / ment12
+
+    # account_notifications for a DID: its rows as hivemind renders them, newest first
+    urls = {("vote", im, "lite-root"): f"@{alice}/lite-root", ("reply", im, "n-reply"): "@initminer/n-reply",
+            ("reply", bob, "bob-reply"): f"@{bob}/bob-reply", ("mention", im, "n-root"): "@initminer/n-root",
+            ("follow", carol, ""): f"@{carol}", ("follow", im, ""): "@initminer", ("follow", bob, ""): f"@{bob}",
+            ("reblog", bob, "lite-root"): f"@{alice}/lite-root"}
+    want = rendered(session, alice, urls)
+    assert [w["type"] for w in want].count("reply") == 2 and len(want) == 4, want
+    assert intercept(session, "account_notifications", {"account": alice}) == want
+    everything = rendered(session, alice, urls, min_score=0)
+    assert len(everything) == 8 and [w["date"] for w in everything] == sorted((w["date"] for w in everything), reverse=True)
+    assert intercept(session, "account_notifications", {"account": alice, "min_score": 0}) == everything
+    assert page_through(session, {"account": alice, "min_score": 0}, 3) == everything
+    assert intercept(session, "account_notifications", {"account": alice, "type": ["reply"]}) == \
+        [w for w in want if w["type"] == "reply"]
+    assert intercept(session, "account_notifications", {"account": alice, "type": ["vote"]})[0]["score"] == vote_score
+    assert intercept_error(session, "account_notifications", {"account": lite("nobody")})["message"] == \
+        "Assert Exception:Account did:lite:nobody does not exist"
+    assert intercept_error(session, "account_notifications", {"account": alice, "type": ["nope"]})["message"] == \
+        "Assert Exception:unknown notification type: \"nope\""
+
+    # an L1 account: hivemind's rows merged with lite_social's by id = date. The gate's is
+    # hivemind's own answer; mod1's interleaves hivemind rows around carol's two.
+    gate_time = block_time(session, h10)
+    add_hivemind_notification(session, "gate1", "reply", 50, gate_time, "@initminer replied to your post")
+    hm_gate = sql_json(session, "hivemind_endpoints.bridge_api_account_notifications(CAST(:p AS jsonb))",
+                       {"p": json.dumps({"account": "gate1"})})
+    assert len(hm_gate) == 1 and intercept(session, "account_notifications", {"account": "gate1"}) == hm_gate
+    t_follow, t_reblog = (session.execute(text(
+        "SELECT to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS') FROM lite_social.notifications"
+        " WHERE dst_did = :d AND type = :t"), {"d": mod1, "t": t}).scalar() for t in ("follow", "reblog"))
+    assert t_follow < t_reblog
+
+    def shift(at: str, interval: str) -> str:
+        shifted: str = session.execute(text(
+            "SELECT to_char(CAST(:t AS timestamp) + CAST(:i AS interval), 'YYYY-MM-DD\"T\"HH24:MI:SS')"),
+            {"t": at, "i": interval}).scalar_one()
+        return shifted
+
+    for type_, score, at in (("reply", 50, shift(t_follow, "-10 minutes")), ("mention", 25, shift(t_follow, "1 second")),
+                             ("vote", 75, shift(t_reblog, "10 minutes"))):
+        add_hivemind_notification(session, "mod1", type_, score, at, f"@initminer {NOTIFY_MSG[type_]}")
+    hm = sql_json(session, "hivemind_endpoints.bridge_api_account_notifications(CAST(:p AS jsonb))",
+                  {"p": json.dumps({"account": "mod1", "min_score": 15})})
+    lt = rendered(session, mod1, {("follow", carol, ""): f"@{carol}", ("reblog", carol, "m-post"): "@mod1/m-post"}, 15)
+    assert [h_["type"] for h_ in hm] == ["vote", "mention", "reply"] and [r["type"] for r in lt] == ["reblog", "follow"]
+    merged = [hm[0], lt[0], hm[1], lt[1], hm[2]]
+    params = {"account": "mod1", "min_score": 15}
+    assert intercept(session, "account_notifications", params) == merged
+    for limit in (1, 2):
+        assert page_through(session, params, limit) == merged, limit
+    assert intercept(session, "account_notifications", {**params, "type": ["follow"]}) == [lt[1]]
+    assert intercept(session, "account_notifications", {"account": "mod1"}) == hm   # lite rows score 15
+    session.execute(text("UPDATE hivemind_app.hive_accounts SET lastread_at = CAST(:t AS timestamp) WHERE name = 'mod1'"),
+                    {"t": shift(t_follow, "2 seconds")})
+    session.commit()
+    lastread = shift(t_follow, "2 seconds").replace("T", " ")
+    assert intercept(session, "unread_notifications", {"account": "mod1", "min_score": 15}) == \
+        {"lastread": lastread, "unread": 1 + 1}   # hivemind's vote, carol's reblog
+    assert intercept(session, "unread_notifications", {"account": "mod1"}) == {"lastread": lastread, "unread": 1}
+
+    # an unvote updates the vote's row: one row, the unvote's block and score
+    session.execute(text("UPDATE hivemind_app.hive_votes SET rshares = 0"
+                         " WHERE post_id = hivemind_postgrest_utilities.find_comment_id('gate1', 'lite-root', True)"))
+    session.commit()
+    voted_at = session.execute(text("SELECT block_num FROM lite_social.notifications WHERE type = 'vote'")).scalar()
+    wallet.api.vote("initminer", "gate1", "lite-root", 0)
+    h11 = drive()
+    assert session.execute(text(
+        "SELECT score, block_num > :b FROM lite_social.notifications WHERE type = 'vote'"), {"b": voted_at}).fetchall() == \
+        [(-1, True)]
+    rows = {r for r in rows if r[1] != "vote"} | {(alice, "vote", im, "gate1", "lite-root", -1)}
+    assert notification_rows(session) == rows
+    assert intercept(session, "account_notifications", {"account": alice, "type": ["vote"], "min_score": 0}) == []
+
+    # ===================================================================== #
+    # the read marker: unread counts from the registration until alice sets one
+    # ===================================================================== #
+    registered = session.execute(text(
+        "SELECT to_char(created_at, 'YYYY-MM-DD HH24:MI:SS') FROM lite_posts.lite_profiles WHERE name = 'alice'")).scalar()
+    assert intercept(session, "unread_notifications", {"account": alice}) == {"lastread": registered, "unread": 3}
+    now, later = future_iso(init_node, 0), future_iso(init_node, 60)
+    p = phase()
+    p.add("lr-future", op("set_last_read", alice, date=later), key["alice"],
+          rejected(f"date {later} is after the block time"))
+    p.add("lr-alice", op("set_last_read", alice, date=now), key["alice"])
+    p.add("lr-bad", op("set_last_read", alice, date="2026-01-01"), key["alice"],
+          rejected("invalid date 2026-01-01: expected YYYY-MM-DDTHH:MM:SS"))
+    p.add("lr-l1", op("set_last_read", im, date=now), key["initminer"],
+          rejected("only lite accounts set a read marker here"))
+    p.broadcast()
+    h12 = drive()
+    b = p.check(h11)
+
+    def read_marks() -> list[tuple[Any, ...]]:
+        return [tuple(r) for r in session.execute(text(
+            "SELECT did, to_char(read_at, 'YYYY-MM-DD\"T\"HH24:MI:SS'), block_num FROM lite_social.last_read")).fetchall()]
+
+    assert read_marks() == [(alice, now, b["lr-alice"])]
+    assert intercept(session, "unread_notifications", {"account": alice}) == {"lastread": now.replace("T", " "), "unread": 0}
+    p = phase()
+    p.add("lr-older", op("set_last_read", alice, date="2020-01-01T00:00:00"), key["alice"])   # the user's choice
+    p.broadcast()
+    drive()
+    b = p.check(h12)
+    assert read_marks() == [(alice, "2020-01-01T00:00:00", b["lr-older"])]
+    assert intercept(session, "unread_notifications", {"account": alice}) == \
+        {"lastread": "2020-01-01 00:00:00", "unread": 3}   # both replies and the mention
+
+    # ===================================================================== #
+    # lookup_accounts: registered lite names by prefix, as DIDs
+    # ===================================================================== #
+    assert intercept(session, "lookup_accounts", {"prefix": "al"}) == [alice]
+    assert intercept(session, "lookup_accounts", {"prefix": "did:lite:ca"}) == [carol]
+    assert intercept(session, "lookup_accounts", {"prefix": "ment"}) == [lite(m) for m in ment[:10]]
+    assert intercept(session, "lookup_accounts", {"prefix": "ment", "limit": 3}) == [lite(m) for m in ment[:3]]
+    assert intercept(session, "lookup_accounts", {"prefix": "zz"}) == []
+    assert intercept_error(session, "lookup_accounts", {"prefix": "a", "limit": 51})["message"] == \
+        "Assert Exception:limit = 51 outside valid range [1:50]"
+
+    # the role hivemind's PostgREST runs as serves them
+    calls = [("account_notifications", {"account": alice, "min_score": 0}), ("account_notifications", params),
+             ("unread_notifications", {"account": alice}), ("lookup_accounts", {"prefix": "al"})]
+    as_role = subprocess.run(
+        ["psql", haf_node.database_url, "-v", "ON_ERROR_STOP=on", "-qtA", "-c",
+         f"SET ROLE {HIVEMIND_ROLE};\n" + "\n".join(
+             f"SELECT lite_posts.intercept('lite', '{m}', '{json.dumps(a)}')::text;" for m, a in calls)],
+        capture_output=True, text=True, check=True).stdout.splitlines()
+    assert [json.loads(line) for line in as_role] == [intercept(session, m, a) for m, a in calls], as_role

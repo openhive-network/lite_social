@@ -1,5 +1,5 @@
 -- lite_social — the lite-account social graph on the l2_framework (issue hive/haf#214,
--- implementation plan Phase 3).
+-- implementation plan Phases 3 and 4).
 --
 -- Lite accounts (did:lite:<name>, registered by the lite_account app) have no hivemind
 -- account, so hivemind's follow / mute / reblog / subscribe / profile handlers cannot
@@ -36,8 +36,15 @@
 --   community_mute_post / community_unmute_post { actor (hive), community, author, permlink, notes? }
 --       -- against the actor's role in hivemind_app.hive_roles, as hivemind's
 --          community_set_role / mutePost rules
+--   set_last_read { actor (lite), date }  -- the notification read marker, not after the block
 -- Ops are judged against the state the dependencies have committed when the op is
 -- applied: at least the op's block (the registry gate), possibly later.
+--
+-- Notifications (hivemind addresses every notification about an attested post to its
+-- gate): follow and reblog are recorded when the op applies; reply, mention and vote by
+-- a pass over each range's L1 operations after its L2 ops (notify_range). Ids are
+-- hivemind's own snowflake (hivemind_app.notification_id) over lite type ids hivemind
+-- does not use, so they are time-ordered with hivemind's and never equal to one.
 
 -- ---------------------------------------------------------------------------
 -- Context + tables
@@ -214,6 +221,47 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 -- install block so an existing deployment gets it.
 CREATE INDEX IF NOT EXISTS idx_list_follows_source ON list_follows (source);
 
+-- Notifications to identities (DIDs) and the lite accounts' read markers. Outside the
+-- install block so an existing deployment gets them; registered with HAF (idempotent) so
+-- a fork undoes them. A notification is unique by its natural key: a replayed or
+-- repeated event (an edit, a re-follow) adds nothing, a re-vote updates the vote's row.
+-- l1_author / permlink are hivemind's key of the post ('' when none: follow).
+DO $$
+DECLARE
+  __schema VARCHAR;
+BEGIN
+  SHOW SEARCH_PATH INTO __schema;
+  CREATE TABLE IF NOT EXISTS notifications (
+    id         BIGINT    NOT NULL,
+    dst_did    TEXT      NOT NULL,
+    type       TEXT      NOT NULL CHECK (type IN ('reply', 'vote', 'follow', 'reblog', 'mention')),
+    src        TEXT      NOT NULL,
+    l1_author  TEXT      NOT NULL DEFAULT '',
+    permlink   TEXT      NOT NULL DEFAULT '',
+    community  TEXT,
+    score      SMALLINT  NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    block_num  INT       NOT NULL,
+    CONSTRAINT pk_notifications PRIMARY KEY (id),
+    CONSTRAINT uq_notifications UNIQUE (dst_did, type, src, l1_author, permlink)
+  );
+  CREATE INDEX IF NOT EXISTS idx_notifications_dst_id ON notifications (dst_did, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_notifications_dst_created ON notifications (dst_did, created_at);
+  PERFORM hive.app_register_table(__schema, 'notifications', __schema);
+
+  CREATE TABLE IF NOT EXISTS last_read (
+    did       TEXT      NOT NULL,
+    read_at   TIMESTAMP NOT NULL,
+    block_num INT       NOT NULL,
+    CONSTRAINT pk_last_read PRIMARY KEY (did)
+  );
+  PERFORM hive.app_register_table(__schema, 'last_read', __schema);
+
+  -- the counter part of notification ids (unique within a second and type; not chain state)
+  CREATE SEQUENCE IF NOT EXISTS notification_counter;
+END
+$$;
+
 -- ---------------------------------------------------------------------------
 -- Validation helpers. Each RAISEs the message the `rejected` receipt carries.
 -- ---------------------------------------------------------------------------
@@ -389,12 +437,66 @@ END
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Notifications
+-- ---------------------------------------------------------------------------
+
+-- A block's time, as a point read on the context's block view.
+CREATE OR REPLACE FUNCTION block_time(_block_num INT)
+RETURNS TIMESTAMP
+LANGUAGE sql
+STABLE
+SET search_path TO lite_social, public
+AS $$
+  SELECT created_at FROM blocks_view WHERE num = _block_num
+$$;
+
+-- A new notification id: hivemind's snowflake (seconds since its genesis, type, counter)
+-- with the lite type id = 32 + hivemind's id of that type, a range hivemind's types
+-- (1..17) never reach. plpgsql: hivemind is resolved when called, not at install.
+CREATE OR REPLACE FUNCTION new_notification_id(_created_at TIMESTAMP, _type TEXT)
+RETURNS BIGINT
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_social, public
+AS $$
+BEGIN
+  RETURN hivemind_app.notification_id(
+    _created_at,
+    ('{"reply": 44, "reblog": 46, "follow": 47, "mention": 48, "vote": 49}'::JSONB->>_type)::INT,
+    (nextval('lite_social.notification_counter') % 4194304)::INT);
+END
+$$;
+
+-- Records one notification at _block_num's time; none to oneself, none twice (natural key).
+-- Scores as hivemind's defaults: reply and mention 25, follow and reblog 15.
+CREATE OR REPLACE FUNCTION notify(_dst TEXT, _type TEXT, _src TEXT, _l1_author TEXT, _permlink TEXT, _block_num INT)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_social, public
+AS $$
+DECLARE
+  __created_at TIMESTAMP;
+BEGIN
+  IF _dst = _src THEN
+    RETURN;
+  END IF;
+  __created_at := block_time(_block_num);
+  INSERT INTO notifications(id, dst_did, type, src, l1_author, permlink, score, created_at, block_num)
+  VALUES (new_notification_id(__created_at, _type), _dst, _type, _src, _l1_author, _permlink,
+          CASE WHEN _type IN ('follow', 'reblog') THEN 15 ELSE 25 END, __created_at, _block_num)
+  ON CONFLICT ON CONSTRAINT uq_notifications DO NOTHING;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Operation handlers, one per family; l2_apply dispatches to them.
 -- ---------------------------------------------------------------------------
 
 -- follow / unfollow, mute / unmute, blacklist / unblacklist. follow and mute exclude each
 -- other (hivemind's follow state is one of them); blacklists are independent of both.
--- Re-adding an edge or removing a missing one is applied and changes nothing.
+-- Re-adding an edge or removing a missing one is applied and changes nothing. A new
+-- follow notifies the target.
 CREATE OR REPLACE FUNCTION apply_edge(_method TEXT, _actor TEXT, _target TEXT, _block_num INT)
 RETURNS VOID
 LANGUAGE plpgsql
@@ -407,6 +509,9 @@ BEGIN
     WHEN 'follow' THEN
       INSERT INTO follows(follower, following, block_num) VALUES (_actor, _target, _block_num)
         ON CONFLICT DO NOTHING;
+      IF FOUND THEN
+        PERFORM notify(_target, 'follow', _actor, '', '', _block_num);
+      END IF;
       DELETE FROM mutes WHERE observer = _actor AND muted = _target;
     WHEN 'unfollow' THEN
       DELETE FROM follows WHERE follower = _actor AND following = _target;
@@ -450,7 +555,8 @@ END
 $$;
 
 -- reblog / unreblog. Only reblog checks the post: a reblog of a post deleted since can
--- still be removed.
+-- still be removed. A new reblog notifies the post's author: the attester of an attested
+-- post, else the L1 author.
 CREATE OR REPLACE FUNCTION apply_reblog(_method TEXT, _actor TEXT, _author TEXT, _permlink TEXT, _block_num INT)
 RETURNS VOID
 LANGUAGE plpgsql
@@ -468,6 +574,12 @@ BEGIN
   END IF;
   INSERT INTO reblogs(did, author, permlink, block_num) VALUES (_actor, _author, _permlink, _block_num)
     ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    PERFORM notify(COALESCE((SELECT 'did:lite:' || bp.attester FROM lite_posts.bridge_posts bp
+                             WHERE bp.l1_author = _author AND bp.permlink = _permlink AND bp.attested_block IS NOT NULL),
+                            'did:hive:' || _author),
+                   'reblog', _actor, _author, _permlink, _block_num);
+  END IF;
 END
 $$;
 
@@ -592,6 +704,34 @@ BEGIN
 END
 $$;
 
+-- set_last_read: the lite account's notification read marker, any date up to the op's
+-- block time (an earlier one than the current marker included).
+CREATE OR REPLACE FUNCTION apply_last_read(_actor TEXT, _date TEXT, _block_num INT)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_social, public
+AS $$
+DECLARE
+  __read_at TIMESTAMP;
+BEGIN
+  PERFORM require_method(_actor, 'lite', 'only lite accounts set a read marker here');
+  BEGIN
+    IF _date IS NULL OR _date !~ '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$' THEN
+      RAISE invalid_datetime_format;
+    END IF;
+    __read_at := _date::TIMESTAMP;
+  EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN
+    RAISE EXCEPTION 'invalid date %: expected YYYY-MM-DDTHH:MM:SS', COALESCE(_date, '<missing>');
+  END;
+  IF __read_at > block_time(_block_num) THEN
+    RAISE EXCEPTION 'date % is after the block time', _date;
+  END IF;
+  INSERT INTO last_read(did, read_at, block_num) VALUES (_actor, __read_at, _block_num)
+    ON CONFLICT (did) DO UPDATE SET read_at = EXCLUDED.read_at, block_num = EXCLUDED.block_num;
+END
+$$;
+
 -- ---------------------------------------------------------------------------
 -- App callbacks — the only business logic the framework needs.
 -- ---------------------------------------------------------------------------
@@ -610,7 +750,7 @@ BEGIN
        'follow', 'unfollow', 'mute', 'unmute', 'blacklist', 'unblacklist',
        'follow_blacklist', 'unfollow_blacklist', 'follow_muted', 'unfollow_muted',
        'reblog', 'unreblog', 'subscribe', 'unsubscribe', 'set_profile',
-       'community_set_role', 'community_mute_post', 'community_unmute_post']), FALSE) THEN
+       'community_set_role', 'community_mute_post', 'community_unmute_post', 'set_last_read']), FALSE) THEN
     RAISE EXCEPTION 'unknown lite_social method: %', _op->>'method';
   END IF;
   PERFORM parse_did(_op->'args'->>'actor');
@@ -646,9 +786,155 @@ BEGIN
     WHEN __method IN ('community_mute_post', 'community_unmute_post') THEN
       PERFORM apply_muted_post(__method, __actor, __args->>'community', __args->>'author', __args->>'permlink',
                                __args->>'notes', _block_num);
+    WHEN __method = 'set_last_read' THEN
+      PERFORM apply_last_read(__actor, __args->>'date', _block_num);
     ELSE
       RAISE EXCEPTION 'unknown lite_social method: %', __method;
   END CASE;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Notification pass over a block range's L1 operations, run after the range's L2 ops.
+-- ---------------------------------------------------------------------------
+
+-- The score hivemind gives _voter's vote on the post (hivemind_app.calculate_notify_vote_score
+-- over its payout and rshares); 0 when hivemind holds no such vote.
+CREATE OR REPLACE FUNCTION vote_score(_voter TEXT, _author TEXT, _permlink TEXT)
+RETURNS SMALLINT
+LANGUAGE plpgsql
+STABLE
+AS $$
+BEGIN
+  RETURN COALESCE((
+    SELECT hivemind_app.calculate_notify_vote_score(hp.payout + hp.pending_payout, hp.abs_rshares, hv.rshares)
+    FROM hivemind_app.hive_accounts va
+    JOIN hivemind_app.hive_votes hv ON hv.voter_id = va.id
+    JOIN hivemind_app.hive_posts hp ON hp.id = hv.post_id AND hp.counter_deleted = 0
+    JOIN hivemind_app.hive_accounts pa ON pa.id = hp.author_id
+    JOIN hivemind_app.hive_permlink_data pd ON pd.id = hp.permlink_id
+    WHERE va.name = _voter AND pa.name = _author AND pd.permlink = _permlink), 0);
+END
+$$;
+
+-- The comments a range contributes, each with its source identity:
+--   * an L1 comment_operation of the range (src did:hive:<author>), unless lite_posts
+--     indexed it as a marked gate comment: those count as their attester's only once
+--     attested, below;
+--   * a gate comment whose current version was attested in the range (src
+--     did:lite:<attester>, at the attestation's block), its content read from lite_posts'
+--     record of the gate's comment_operation. So a lite comment counts from the block its
+--     author vouches for it, whenever that comes after the gate's comment.
+-- lite_posts has committed at least the range (the registry gate). A version attested
+-- again later than lite_posts' head is counted when its range comes.
+CREATE OR REPLACE FUNCTION range_comments(_first_block INT, _last_block INT)
+RETURNS TABLE(block_num INT, author TEXT, permlink TEXT, parent_author TEXT, parent_permlink TEXT, body TEXT,
+              src TEXT, attester TEXT)
+LANGUAGE plpgsql
+STABLE
+SET search_path TO lite_social, hive, hafd, public
+AS $$
+DECLARE
+  __comment_type_id SMALLINT := (SELECT id FROM hafd.operation_types WHERE name = 'hive::protocol::comment_operation');
+BEGIN
+  RETURN QUERY
+  SELECT ov.block_num, ov.body_value->>'author', ov.body_value->>'permlink', ov.body_value->>'parent_author',
+         ov.body_value->>'parent_permlink', ov.body_value->>'body', 'did:hive:' || (ov.body_value->>'author'), NULL::TEXT
+  FROM operations_view ov
+  WHERE ov.op_type_id = __comment_type_id AND ov.block_num BETWEEN _first_block AND _last_block
+    AND NOT EXISTS (SELECT 1 FROM lite_posts.bridge_posts bp
+                    WHERE bp.l1_author = ov.body_value->>'author' AND bp.permlink = ov.body_value->>'permlink')
+  UNION ALL
+  SELECT bp.attested_block, bp.l1_author, bp.permlink, c.bv->>'parent_author', c.bv->>'parent_permlink', c.bv->>'body',
+         'did:lite:' || bp.attester, bp.attester
+  FROM lite_posts.bridge_posts bp
+  -- a point read by operation id (a join pushes no equality through the view's UNION)
+  CROSS JOIN LATERAL (SELECT ov.body_value AS bv FROM lite_posts.operations_view ov WHERE ov.id = bp.comment_op_id) c
+  WHERE bp.attested_block BETWEEN _first_block AND _last_block AND bp.attested_hash = bp.current_hash
+    AND bp.retracted_block IS NULL AND bp.deleted_block IS NULL;
+END
+$$;
+
+-- The lite accounts _body mentions, in order of first mention, at most the first 10:
+-- @did:lite:<name>, or @<name> when no L1 account of that name exists at _block_num (a
+-- name hivemind resolves to an L1 account stays hivemind's); <name> registered by then.
+-- The @<name> grammar and its boundaries are hivemind's mention regex.
+CREATE OR REPLACE FUNCTION body_mentions(_body TEXT, _block_num INT)
+RETURNS TABLE(did TEXT)
+LANGUAGE sql
+STABLE
+SET search_path TO lite_social, public
+AS $$
+  SELECT 'did:lite:' || m.name
+  FROM (
+    SELECT DISTINCT ON (x.name) x.name, x.ord
+    FROM (
+      SELECT lower(r.m[2]) AS name, r.m[1] IS NOT NULL AS is_did, r.ord
+      FROM regexp_matches(_body, '(?:^|[^a-zA-Z0-9_!#$%&*@\\/])@(did:lite:)?([a-zA-Z0-9.-]{1,16}[a-zA-Z0-9])(?![a-z])', 'g')
+           WITH ORDINALITY AS r(m, ord)
+    ) x
+    WHERE EXISTS (SELECT 1 FROM lite_account.lite_accounts la WHERE la.name = x.name AND la.created_block <= _block_num)
+      AND (x.is_did OR NOT lite_account.l1_account_exists(x.name, _block_num))
+    ORDER BY x.name, x.ord
+  ) m
+  ORDER BY m.ord
+  LIMIT 10
+$$;
+
+-- The range's reply, mention and vote notifications to lite accounts (follow and reblog
+-- are recorded as their ops apply):
+--   reply    a comment whose parent is a post attested by a lite account; not when the
+--            commenter is the parent's gate (an L1 comment) or the parent's attester
+--   mention  body_mentions of each comment; not by a source the mentioned account mutes
+--   vote     an L1 vote on an attested post, but for its gate's; one row per voter and
+--            post, carrying the latest vote's score and block (an unvote included)
+CREATE OR REPLACE FUNCTION notify_range(_first_block INT, _last_block INT)
+RETURNS VOID
+LANGUAGE plpgsql
+VOLATILE
+SET search_path TO lite_social, hive, hafd, public
+AS $$
+DECLARE
+  __vote_type_id SMALLINT := (SELECT id FROM hafd.operation_types WHERE name = 'hive::protocol::vote_operation');
+BEGIN
+  PERFORM notify(n.dst, n.type, n.src, n.author, n.permlink, n.block_num)
+  FROM (
+    WITH c AS MATERIALIZED (
+      SELECT * FROM range_comments(_first_block, _last_block)
+    )
+    SELECT 'did:lite:' || p.attester AS dst, 'reply' AS type, c.src, c.author, c.permlink, c.block_num
+    FROM c
+    JOIN lite_posts.bridge_posts p ON p.l1_author = c.parent_author AND p.permlink = c.parent_permlink
+    WHERE c.parent_author <> '' AND p.attested_block IS NOT NULL
+      AND p.retracted_block IS NULL AND p.deleted_block IS NULL
+      AND NOT (c.attester IS NULL AND c.author = p.l1_author)
+      AND c.attester IS DISTINCT FROM p.attester
+    UNION ALL
+    SELECT m.did, 'mention', c.src, c.author, c.permlink, c.block_num
+    FROM c
+    CROSS JOIN LATERAL body_mentions(c.body, c.block_num) m
+    WHERE NOT EXISTS (SELECT 1 FROM mutes mu WHERE mu.observer = m.did AND mu.muted = c.src AND mu.block_num <= c.block_num)
+    ORDER BY 6, 2, 1, 3
+  ) n;
+
+  INSERT INTO notifications(id, dst_did, type, src, l1_author, permlink, score, created_at, block_num)
+  SELECT new_notification_id(t.created_at, 'vote'), v.dst, 'vote', v.src, v.author, v.permlink,
+         vote_score(v.voter, v.author, v.permlink), t.created_at, v.block_num
+  FROM (
+    SELECT DISTINCT ON (ov.body_value->>'voter', p.l1_author, p.permlink)
+           'did:lite:' || p.attester AS dst, 'did:hive:' || (ov.body_value->>'voter') AS src,
+           ov.body_value->>'voter' AS voter, p.l1_author AS author, p.permlink, ov.block_num
+    FROM operations_view ov
+    JOIN lite_posts.bridge_posts p ON p.l1_author = ov.body_value->>'author' AND p.permlink = ov.body_value->>'permlink'
+    WHERE ov.op_type_id = __vote_type_id AND ov.block_num BETWEEN _first_block AND _last_block
+      AND p.attested_block IS NOT NULL AND p.retracted_block IS NULL AND p.deleted_block IS NULL
+      AND ov.body_value->>'voter' <> p.l1_author
+    ORDER BY ov.body_value->>'voter', p.l1_author, p.permlink, ov.id DESC
+  ) v
+  CROSS JOIN LATERAL (SELECT block_time(v.block_num) AS created_at) t
+  ORDER BY v.block_num, v.voter
+  ON CONFLICT ON CONSTRAINT uq_notifications DO UPDATE
+    SET id = EXCLUDED.id, score = EXCLUDED.score, created_at = EXCLUDED.created_at, block_num = EXCLUDED.block_num;
 END
 $$;
 
@@ -666,6 +952,7 @@ SET search_path TO lite_social, l2, hive, hafd, public
 AS $$
 BEGIN
   PERFORM l2.process_block_range(custom_json_id(), _block_range.first_block, _block_range.last_block, current_schema());
+  PERFORM notify_range(_block_range.first_block, _block_range.last_block);
 END
 $$;
 
