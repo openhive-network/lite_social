@@ -23,6 +23,13 @@
 -- and the follow tables are filled by the test. block_before_head counts from
 -- stub_head when it has a row, so a test can move the feed window.
 --
+-- Notifications: lite_social's index-time pass reads hive_votes / hive_posts' payout and
+-- rshares through hivemind's calculate_notify_vote_score and builds ids with hivemind's
+-- notification_id (both copied verbatim); the serving seam calls
+-- bridge_api_account_notifications / bridge_api_unread_notifications, which here answer
+-- from canned rows in hivemind_endpoints.stub_notifications (hivemind's output shape,
+-- hivemind's id paging) and hive_accounts.lastread_at.
+--
 -- Idempotent. Apply with psql before scripts/install_app.sh.
 CREATE SCHEMA IF NOT EXISTS hivemind_app;
 CREATE SCHEMA IF NOT EXISTS hivemind_postgrest_utilities;
@@ -33,6 +40,7 @@ CREATE TABLE IF NOT EXISTS hivemind_app.hive_accounts (
     name VARCHAR(16) COLLATE "C" NOT NULL,
     followers INTEGER NOT NULL DEFAULT 0,
     following INTEGER NOT NULL DEFAULT 0,
+    lastread_at TIMESTAMP NOT NULL DEFAULT '1970-01-01 00:00:00',
     CONSTRAINT hive_accounts_ux1 UNIQUE (name)
 );
 
@@ -78,9 +86,19 @@ CREATE TABLE IF NOT EXISTS hivemind_app.hive_posts (
     sc_hot REAL NOT NULL DEFAULT 0,
     payout NUMERIC NOT NULL DEFAULT 0,
     pending_payout NUMERIC NOT NULL DEFAULT 0,
+    abs_rshares NUMERIC NOT NULL DEFAULT 0,
     is_paidout BOOLEAN NOT NULL DEFAULT FALSE,
     CONSTRAINT hive_posts_pkey PRIMARY KEY (id),
     CONSTRAINT hive_posts_ux1 UNIQUE (author_id, permlink_id, counter_deleted)
+);
+
+-- the current state of each vote (hivemind keeps one row per voter and post)
+CREATE TABLE IF NOT EXISTS hivemind_app.hive_votes (
+    id SERIAL PRIMARY KEY,
+    post_id INTEGER NOT NULL,
+    voter_id INTEGER NOT NULL,
+    rshares BIGINT NOT NULL DEFAULT 0,
+    CONSTRAINT hive_votes_voter_id_post_id_unique UNIQUE (voter_id, post_id)
 );
 
 -- an account's own posts and reblogs, the rows hivemind's feed is built from
@@ -127,10 +145,13 @@ CREATE TABLE IF NOT EXISTS hivemind_app.stub_head (
     block INTEGER NOT NULL
 );
 
+-- SECURITY DEFINER: hivemind's serving role reaches hivemind's own state; the stub's is
+-- HAF's, which that role cannot read (block_before_head calls this at serving time)
 CREATE OR REPLACE FUNCTION hivemind_app.completed_block_num()
 RETURNS INTEGER
 LANGUAGE sql
 STABLE
+SECURITY DEFINER
 AS $$
   SELECT COALESCE((SELECT completed_block FROM hivemind_app.stub_state LIMIT 1),
                   (SELECT consistent_block FROM hafd.hive_state))
@@ -144,6 +165,30 @@ AS $$
   SELECT COALESCE((SELECT block FROM hivemind_app.stub_head LIMIT 1), hivemind_app.completed_block_num())
          - CAST(extract(epoch FROM _time) / 3 AS INTEGER)
 $$;
+
+-- hivemind's own (utility_functions.sql, notifications_view.sql)
+CREATE OR REPLACE FUNCTION hivemind_app.hive_genesis_time()
+RETURNS TIMESTAMP LANGUAGE sql IMMUTABLE AS $f$ SELECT '2016-03-24T16:00:00'::TIMESTAMP $f$;
+CREATE OR REPLACE FUNCTION hivemind_app.notification_id(created_at TIMESTAMP, type_id INT, counter INT)
+RETURNS BIGINT LANGUAGE plpgsql IMMUTABLE STRICT AS $f$
+DECLARE
+  id BIGINT;
+BEGIN
+  ASSERT type_id BETWEEN 0 AND 63;
+  ASSERT counter BETWEEN 0 AND 4194303;
+  SELECT (extract(epoch FROM (created_at - hivemind_app.hive_genesis_time()))::BIGINT << 6 | type_id) << 22 | counter INTO id;
+  RETURN id;
+END $f$;
+CREATE OR REPLACE FUNCTION hivemind_app.calculate_notify_vote_score(_payout NUMERIC, _abs_rshares NUMERIC, _rshares BIGINT)
+RETURNS INT LANGUAGE sql IMMUTABLE AS $f$
+  SELECT CASE _abs_rshares = 0
+    WHEN TRUE THEN CAST(0 AS INT)
+    ELSE CASE
+        WHEN (((_payout) / _abs_rshares) * 1000 * _rshares < 20) THEN -1
+        ELSE LEAST(100, (LENGTH(CAST(CAST((((_payout) / _abs_rshares) * 1000 * _rshares) AS BIGINT) AS TEXT)) - 1) * 25)
+      END
+  END
+$f$;
 
 DO $$
 BEGIN
@@ -168,6 +213,10 @@ CREATE TABLE IF NOT EXISTS hivemind_endpoints.stub_posts (
   ord INT PRIMARY KEY, root TEXT NOT NULL, ranked BOOLEAN NOT NULL, post JSONB NOT NULL);
 -- the authors whose reputation the stub puts below hivemind's gray line
 CREATE TABLE IF NOT EXISTS hivemind_endpoints.stub_grayed (name TEXT PRIMARY KEY);
+-- canned hivemind notifications of `account`, rendered as hivemind's account_notifications
+CREATE TABLE IF NOT EXISTS hivemind_endpoints.stub_notifications (
+  id BIGINT PRIMARY KEY, account TEXT NOT NULL, type TEXT NOT NULL, score INT NOT NULL,
+  created_at TIMESTAMP NOT NULL, msg TEXT NOT NULL, url TEXT NOT NULL);
 
 CREATE OR REPLACE VIEW hivemind_app.hive_accounts_view AS
   SELECT a.id, a.name,
@@ -286,6 +335,52 @@ BEGIN
 END $f$;
 CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.parse_integer_argument_from_json(_params JSONB, _arg_name TEXT, _exception_on_unset_field BOOLEAN)
 RETURNS INTEGER LANGUAGE sql IMMUTABLE AS $f$ SELECT (NULLIF(_params->>_arg_name, ''))::NUMERIC::INT $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.parse_bigint_argument_from_json(_params JSONB, _arg_name TEXT, _exception_on_unset_field BOOLEAN)
+RETURNS BIGINT LANGUAGE sql IMMUTABLE AS $f$ SELECT (NULLIF(_params->>_arg_name, ''))::NUMERIC::BIGINT $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.valid_bigint(
+  _num BIGINT, _default_num BIGINT, _lbound BIGINT DEFAULT NULL, _ubound BIGINT DEFAULT NULL, _name TEXT DEFAULT 'integer value')
+RETURNS BIGINT LANGUAGE plpgsql IMMUTABLE AS $f$
+BEGIN
+  _num := COALESCE(_num, _default_num);
+  IF (_lbound IS NOT NULL AND _num < _lbound) OR (_ubound IS NOT NULL AND _num > _ubound) THEN
+    PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception(
+      _name || ' = ' || _num || ' outside valid range [' || COALESCE(_lbound::TEXT, '') || ':' || COALESCE(_ubound::TEXT, '') || ']');
+  END IF;
+  RETURN _num;
+END $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.json_date(_date TIMESTAMP DEFAULT NULL)
+RETURNS TEXT LANGUAGE sql IMMUTABLE AS $f$
+  SELECT CASE WHEN _date IS NULL OR _date = 'infinity' THEN '1969-12-31T23:59:59'
+              ELSE to_char(_date, 'YYYY-MM-DD') || 'T' || to_char(_date, 'HH24:MI:SS') END $f$;
+-- position in the array = hivemind's notification type_id
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.get_notify_type_names()
+RETURNS TEXT[] LANGUAGE sql IMMUTABLE AS $f$
+  SELECT ARRAY['new_community', 'set_role', 'set_props', 'set_title', 'mute_post', 'unmute_post',
+               'pin_post', 'unpin_post', 'flag_post', 'error', 'subscribe', 'reply',
+               'reply_comment', 'reblog', 'follow', 'mention', 'vote']::TEXT[] $f$;
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.parse_notify_type_ids_from_json(_params JSONB, _arg_name TEXT)
+RETURNS INT[] LANGUAGE plpgsql IMMUTABLE AS $f$
+DECLARE
+  _elem JSONB;
+  _type_id INT;
+  _result INT[] := '{}';
+BEGIN
+  IF _params->_arg_name IS NULL OR jsonb_typeof(_params->_arg_name) = 'null' THEN
+    RETURN NULL;
+  END IF;
+  IF jsonb_typeof(_params->_arg_name) <> 'array' THEN
+    PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception('invalid ' || _arg_name || ' type');
+  END IF;
+  FOR _elem IN SELECT jsonb_array_elements(_params->_arg_name) LOOP
+    _type_id := CASE WHEN jsonb_typeof(_elem) = 'string'
+                     THEN array_position(hivemind_postgrest_utilities.get_notify_type_names(), _elem #>> '{}') END;
+    IF _type_id IS NULL THEN
+      PERFORM hivemind_postgrest_utilities.raise_parameter_validation_exception('unknown notification type: ' || _elem::TEXT);
+    END IF;
+    _result := array_append(_result, _type_id);
+  END LOOP;
+  RETURN NULLIF(_result, '{}');
+END $f$;
 CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.valid_number(
   _num INT, _default_num INT, _lbound INT DEFAULT NULL, _ubound INT DEFAULT NULL, _name TEXT DEFAULT 'integer value')
 RETURNS INT LANGUAGE plpgsql IMMUTABLE AS $f$
@@ -627,6 +722,50 @@ BEGIN
       LIMIT __limit) r), '[]');
 END $f$;
 
+-- hivemind's account_notifications over the canned rows: id descending below last_id,
+-- min_score (default 25), type names, limit 1..100; NULL when there is none, as hivemind's
+-- jsonb_agg
+CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_account_notifications(_params JSONB)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE
+  __p         JSONB := hivemind_endpoints.stub_validate(_params, ARRAY['account', 'min_score', 'last_id', 'limit', 'type', 'community']);
+  __min_score INT;
+  __last_id   BIGINT := COALESCE(hivemind_postgrest_utilities.parse_bigint_argument_from_json(__p, 'last_id', False), 0);
+  __limit     INT;
+  __types     INT[] := hivemind_postgrest_utilities.parse_notify_type_ids_from_json(__p, 'type');
+BEGIN
+  PERFORM hivemind_postgrest_utilities.find_account_id(__p->>'account', True);
+  __min_score := hivemind_postgrest_utilities.valid_number(
+    hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'min_score', False), 25, 0, 100, 'score');
+  __limit := hivemind_postgrest_utilities.valid_number(
+    hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'limit', False), 100, 1, 100, 'limit');
+  RETURN (
+    SELECT jsonb_agg(jsonb_build_object('id', n.id::TEXT, 'type', n.type, 'score', n.score,
+                                        'date', hivemind_postgrest_utilities.json_date(n.created_at),
+                                        'msg', n.msg, 'url', n.url) ORDER BY n.id DESC)
+    FROM (SELECT * FROM hivemind_endpoints.stub_notifications
+          WHERE account = __p->>'account' AND score >= __min_score AND NOT (__last_id <> 0 AND id >= __last_id)
+            AND (__types IS NULL OR array_position(hivemind_postgrest_utilities.get_notify_type_names(), type) = ANY (__types))
+          ORDER BY id DESC
+          LIMIT __limit) n);
+END $f$;
+
+-- hivemind's unread_notifications: lastread_at and the canned rows after it
+CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_unread_notifications(_params JSONB)
+RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE
+  __p         JSONB := hivemind_endpoints.stub_validate(_params, ARRAY['account', 'min_score']);
+  __id        INT := hivemind_postgrest_utilities.find_account_id(__p->>'account', True);
+  __min_score INT := hivemind_postgrest_utilities.valid_number(
+                       hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'min_score', False), 25, 0, 100, 'score');
+  __lastread  TIMESTAMP := (SELECT lastread_at FROM hivemind_app.hive_accounts WHERE id = __id);
+BEGIN
+  RETURN jsonb_build_object(
+    'lastread', to_char(__lastread, 'YYYY-MM-DD HH24:MI:SS'),
+    'unread', (SELECT count(*) FROM hivemind_endpoints.stub_notifications
+               WHERE account = __p->>'account' AND created_at > __lastread AND score >= __min_score));
+END $f$;
+
 GRANT USAGE ON SCHEMA hivemind_app, hivemind_postgrest_utilities, hivemind_endpoints TO PUBLIC;
 GRANT SELECT ON ALL TABLES IN SCHEMA hivemind_app TO PUBLIC;
-GRANT SELECT ON hivemind_endpoints.stub_posts, hivemind_endpoints.stub_grayed TO PUBLIC;
+GRANT SELECT ON hivemind_endpoints.stub_posts, hivemind_endpoints.stub_grayed, hivemind_endpoints.stub_notifications TO PUBLIC;
