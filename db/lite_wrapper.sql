@@ -1011,6 +1011,163 @@ BEGIN
 END
 $$;
 
+-- A notifications row as hivemind renders one ({id, type, score, date, msg, url}): an L1
+-- source by its name, a lite one by its DID; the url the post (an attested post under its
+-- attester's DID, as lite_posts serves it), else the source's profile.
+CREATE OR REPLACE FUNCTION lite_social.render_notification(_n lite_social.notifications)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  __src TEXT := regexp_replace(_n.src, '^did:hive:', '');
+BEGIN
+  RETURN jsonb_build_object(
+    'id', _n.id::TEXT,
+    'type', _n.type,
+    'score', _n.score,
+    'date', hivemind_postgrest_utilities.json_date(_n.created_at),
+    'msg', '@' || __src || CASE _n.type WHEN 'reply' THEN ' replied to your post'
+                                        WHEN 'mention' THEN ' mentioned you'
+                                        WHEN 'vote' THEN ' voted on your post'
+                                        WHEN 'follow' THEN ' followed you'
+                                        WHEN 'reblog' THEN ' reblogged your post' END,
+    'url', CASE WHEN _n.permlink <> ''
+                THEN '@' || COALESCE((SELECT ap.lite_author_did FROM lite_posts.attested_posts ap
+                                      WHERE ap.l1_author = _n.l1_author AND ap.permlink = _n.permlink), _n.l1_author)
+                     || '/' || _n.permlink
+                ELSE '@' || __src END);
+END
+$$;
+
+-- lite.account_notifications (account, min_score, last_id, limit, type): hivemind's
+-- parameters (min_score 0..100 default 25, limit 1..100 default 100, type an array of
+-- notification type names, last_id exclusive) over hivemind's 90-day window. A DID's
+-- notifications are lite_social's; an L1 account's are hivemind's merged with lite_social's
+-- rows to did:hive:<account>. Both kinds of id are hivemind's time-ordered snowflake
+-- (db/lite_social.sql), so the merged list is by id descending, i.e. by date, and one
+-- last_id pages both: hivemind is given it as is.
+CREATE OR REPLACE FUNCTION lite_social.account_notifications(_params JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  __p         JSONB := lite_social.named_params(_params,
+                         '{"account": "string", "min_score": "number", "last_id": "number", "limit": "number", "type": "array"}',
+                         ARRAY['account']);
+  __account   TEXT := __p->>'account';
+  __min_score INT;
+  __last_id   BIGINT;
+  __limit     INT;
+  __types     TEXT[];
+  __did       TEXT;
+  __cutoff    INT := hivemind_app.block_before_head('90 days');
+  __stock     JSONB := '[]';
+BEGIN
+  __min_score := hivemind_postgrest_utilities.valid_number(
+    hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'min_score', False), 25, 0, 100, 'score');
+  __last_id := hivemind_postgrest_utilities.valid_bigint(
+    hivemind_postgrest_utilities.parse_bigint_argument_from_json(__p, 'last_id', False), 0, NULL, NULL, 'last_id');
+  __limit := hivemind_postgrest_utilities.valid_number(
+    hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'limit', False), 100, 1, 100, 'limit');
+  IF hivemind_postgrest_utilities.parse_notify_type_ids_from_json(__p, 'type') IS NOT NULL THEN
+    __types := ARRAY(SELECT jsonb_array_elements_text(__p->'type'));
+  END IF;
+
+  IF __account LIKE 'did:lite:%' THEN
+    PERFORM lite_social.check_lite_account(__account);
+    __did := __account;
+  ELSE
+    __stock := COALESCE(hivemind_endpoints.bridge_api_account_notifications(__p), '[]');
+    __did := lite_social.as_did(__account);
+  END IF;
+
+  RETURN (
+    SELECT COALESCE(jsonb_agg(m.item ORDER BY m.id DESC), '[]'::JSONB)
+    FROM (
+      SELECT u.id, u.item
+      FROM (
+        SELECT (s.item->>'id')::BIGINT AS id, s.item FROM jsonb_array_elements(__stock) AS s(item)
+        UNION ALL
+        SELECT l.id, l.item
+        FROM (
+          SELECT n.id, lite_social.render_notification(n) AS item
+          FROM lite_social.notifications n
+          WHERE n.dst_did = __did AND (__last_id = 0 OR n.id < __last_id) AND n.score >= __min_score
+            AND n.block_num > __cutoff AND (__types IS NULL OR n.type = ANY (__types))
+          ORDER BY n.id DESC
+          LIMIT __limit
+        ) l
+      ) u
+      ORDER BY u.id DESC
+      LIMIT __limit
+    ) m);
+END
+$$;
+
+-- lite.unread_notifications (account, min_score): {lastread, unread}. A DID's read marker
+-- is its set_last_read date, else its registration; unread counts its notifications after
+-- it (min_score default 25, hivemind's 90-day window). An L1 account's answer is
+-- hivemind's, its unread plus lite_social's rows to did:hive:<account> after hivemind's
+-- lastread.
+CREATE OR REPLACE FUNCTION lite_social.unread_notifications(_params JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  __p         JSONB := lite_social.named_params(_params, '{"account": "string", "min_score": "number"}', ARRAY['account']);
+  __account   TEXT := __p->>'account';
+  __min_score INT;
+  __did       TEXT;
+  __lastread  TIMESTAMP;
+  __stock     JSONB;
+BEGIN
+  __min_score := hivemind_postgrest_utilities.valid_number(
+    hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'min_score', False), 25, 0, 100, 'score');
+  IF __account LIKE 'did:lite:%' THEN
+    PERFORM lite_social.check_lite_account(__account);
+    __did := __account;
+    __lastread := COALESCE((SELECT lr.read_at FROM lite_social.last_read lr WHERE lr.did = __did),
+                           (SELECT lp.created_at FROM lite_posts.lite_profiles lp
+                            WHERE lp.name = substr(__did, length('did:lite:') + 1)));
+    __stock := jsonb_build_object('lastread', to_char(__lastread, 'YYYY-MM-DD HH24:MI:SS'), 'unread', 0);
+  ELSE
+    __stock := hivemind_endpoints.bridge_api_unread_notifications(__p);
+    __did := lite_social.as_did(__account);
+    __lastread := to_timestamp(__stock->>'lastread', 'YYYY-MM-DD HH24:MI:SS')::TIMESTAMP;
+  END IF;
+  RETURN __stock || jsonb_build_object('unread', (__stock->>'unread')::INT + (
+    SELECT count(*) FROM lite_social.notifications n
+    WHERE n.dst_did = __did AND n.created_at > __lastread AND n.score >= __min_score
+      AND n.block_num > hivemind_app.block_before_head('90 days')));
+END
+$$;
+
+-- lite.lookup_accounts (prefix, limit): the registered lite names starting with prefix (a
+-- did:lite: prefix is accepted), as DIDs by name; limit 1..50, default 10.
+CREATE OR REPLACE FUNCTION lite_social.lookup_accounts(_params JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  __p      JSONB := lite_social.named_params(_params, '{"prefix": "string", "limit": "number"}', ARRAY[]::TEXT[]);
+  __prefix TEXT := regexp_replace(COALESCE(__p->>'prefix', ''), '^did:lite:', '');
+  __limit  INT;
+BEGIN
+  __limit := hivemind_postgrest_utilities.valid_number(
+    hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'limit', False), 10, 1, 50, 'limit');
+  RETURN (
+    SELECT COALESCE(jsonb_agg('did:lite:' || x.name ORDER BY x.name COLLATE "C"), '[]'::JSONB)
+    FROM (SELECT la.name FROM lite_posts.lite_profiles la
+          WHERE starts_with(la.name, __prefix)
+          ORDER BY la.name COLLATE "C"
+          LIMIT __limit) x);
+END
+$$;
+
 -- What lite.get_info merges in (lite_posts.get_info): the methods served here, the
 -- custom_json id as apps.social, the installed version.
 CREATE OR REPLACE FUNCTION lite_social.extension_info()
@@ -1021,7 +1178,8 @@ AS $$
   SELECT jsonb_build_object(
     'methods', jsonb_build_array('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts', 'get_profile',
                                  'get_followers', 'get_following', 'get_follow_count', 'list_subscribers',
-                                 'list_all_subscriptions', 'get_community', 'list_community_roles'),
+                                 'list_all_subscriptions', 'get_community', 'list_community_roles',
+                                 'account_notifications', 'unread_notifications', 'lookup_accounts'),
     'apps', jsonb_build_object('social', lite_social.custom_json_id()),
     'version', (SELECT value FROM lite_social.app_config WHERE key = 'version'))
 $$;
@@ -1056,6 +1214,12 @@ BEGIN
       RETURN lite_social.get_community(_params);
     WHEN 'list_community_roles' THEN
       RETURN lite_social.list_community_roles(_params);
+    WHEN 'account_notifications' THEN
+      RETURN lite_social.account_notifications(_params);
+    WHEN 'unread_notifications' THEN
+      RETURN lite_social.unread_notifications(_params);
+    WHEN 'lookup_accounts' THEN
+      RETURN lite_social.lookup_accounts(_params);
     ELSE
       RETURN NULL;
   END CASE;
@@ -1080,7 +1244,8 @@ BEGIN
   EXECUTE format('GRANT SELECT ON lite_social.follows, lite_social.mutes, lite_social.blacklists,
       lite_social.list_follows, lite_social.reblogs, lite_social.subscriptions, lite_social.profiles,
       lite_social.community_roles, lite_social.muted_posts, lite_social.app_config,
-      lite_social.social_edges, lite_social.subscription_times TO %I', __role);
+      lite_social.social_edges, lite_social.subscription_times, lite_social.notifications,
+      lite_social.last_read TO %I', __role);
   EXECUTE format('GRANT EXECUTE ON FUNCTION
       lite_social.intercept(TEXT, TEXT, JSONB),
       lite_social.extension_info(),
@@ -1106,7 +1271,11 @@ BEGIN
       lite_social.list_all_subscriptions(JSONB),
       lite_social.get_community(JSONB),
       lite_social.list_community_roles(JSONB),
-      lite_social.get_profile(JSONB)
+      lite_social.get_profile(JSONB),
+      lite_social.render_notification(lite_social.notifications),
+      lite_social.account_notifications(JSONB),
+      lite_social.unread_notifications(JSONB),
+      lite_social.lookup_accounts(JSONB)
     TO %I', __role);
 END
 $$;

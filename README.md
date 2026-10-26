@@ -6,7 +6,7 @@ lite-granular community moderation for **lite accounts** (`did:lite:<name>`, reg
 [lite_account](https://gitlab.syncad.com/hive/lite_account)), whose posts
 [lite_posts](https://gitlab.syncad.com/hive/lite_posts) attributes on top of hivemind.
 Design: hive/haf `docs/investigations/2026-10-09-lite-accounts-full-posting-experience.md`
-(§3.3–3.5, §6A.3) and the implementation plan of 2026-10-15, Phase 3 (issue hive/haf#214).
+(§3.3–3.5, §6A.3) and the implementation plan of 2026-10-15, Phases 3 and 4 (issue hive/haf#214).
 
 ## What it does
 
@@ -45,6 +45,7 @@ rejected. A validation failure is a `rejected` receipt carrying the message belo
 | `set_profile` | `actor` (lite), `profile` | a JSON object of at most 8192 bytes of JCS text, keys among hivemind's `posting_json_metadata.profile` set (`name`, `about`, `location`, `website`, `profile_image`, `cover_image`, `pinned`, `version`, `blacklist_description`, `muted_list_description`); replaces the previous profile |
 | `community_set_role` | `actor` (hive), `community`, `target` (lite), `role` | hivemind's `setRole` rules against the actor's role in hivemind's `hive_roles` (guest when it has none): at least mod; the new role (`muted`, `guest`, `member`, `mod`, `admin`; never `owner`) below the actor's; the target's current lite role below the actor's. `guest` deletes the row |
 | `community_mute_post` / `community_unmute_post` | `actor` (hive), `community`, `author`, `permlink`, `notes` (optional) | the actor is at least mod in the community; `community_mute_post` needs a current attested post |
+| `set_last_read` | `actor` (lite), `date` (`YYYY-MM-DDTHH:MM:SS`) | the actor's notification read marker (`last_read`); not later than the op's block time; an earlier date than the current marker is applied too |
 
 Role ids and the community-name grammar are hivemind's (`hive/indexer/community.py`:
 muted -2, guest 0, member 2, mod 4, admin 6, owner 8; `hive-NNNN`).
@@ -76,12 +77,55 @@ Receipt messages (`rejected` unless noted):
 | `community roles are set by hive accounts` / `community roles are set here for lite accounts only` | `community_set_role` by a lite actor / for an L1 target |
 | `invalid role`, `only mods and up can alter roles`, `cannot promote to or above own rank`, `cannot modify higher-role user` | `community_set_role` |
 | `posts are muted by hive accounts`, `only mods and up can mute posts`, `not an attested post <author>/<permlink>` | `community_mute_post` / `community_unmute_post` |
+| `only lite accounts set a read marker here`, `invalid date <d>: expected YYYY-MM-DDTHH:MM:SS`, `date <d> is after the block time` | `set_last_read` |
 
 **Index-time dependency.** Ops are validated when they are applied, against the state
 lite_account, lite_posts and hivemind have committed (community roles in
 `hivemind_app.hive_roles`, accounts, communities, posts): the app reads hivemind at
 **index time**, which is why its loop is gated on it (below). The registry gate guarantees
 that state is at least the op's block; a dependency may be further ahead.
+
+### Notifications
+
+hivemind addresses every notification about an attested post to its gate, resolves
+mentions to L1 accounts only, and knows nothing of lite_social's follows and reblogs.
+lite_social keeps notifications to identities (`did:lite:<name>`, and `did:hive:<name>` for
+what lite actors do to L1 accounts) in `notifications`:
+
+| type | when | to | from | score |
+|---|---|---|---|---|
+| `follow` | a `follow` op adds the edge | the target | the actor | 15 |
+| `reblog` | a `reblog` op adds the reblog | the attester of an attested post, else the L1 author | the actor | 15 |
+| `reply` | a comment whose parent is a post attested by a lite account | the parent's attester | the commenter (`did:hive:`), or the attester of an attested reply (`did:lite:`) | 25 |
+| `mention` | a comment body naming `@did:lite:<name>`, or `@<name>` when no L1 account of that name exists at the comment's block; `<name>` a registered lite account; the first 10 distinct per body | the mentioned account | as `reply` | 25 |
+| `vote` | an L1 `vote_operation` on an attested post | the attester | the voter | hivemind's `calculate_notify_vote_score` over hivemind's payout and rshares |
+
+follow and reblog are recorded when their op applies; an unfollow or unreblog removes
+nothing. reply, mention and vote come from a pass over each range's L1 operations, run
+after the range's L2 ops (`notify_range` in `process_blocks`):
+
+- an L1 comment counts at its block, unless lite_posts indexed it as a marked gate comment;
+  a gate comment counts as its attester's from the block its current version is
+  **attested** (`bridge_posts.attested_block` in the range), whenever that comes after the
+  gate's comment, so its source is the lite account and never the gate. A gate comment
+  never attested notifies nobody.
+- no reply when the commenter is the parent's gate (an L1 comment) or the parent's
+  attester; no vote by the post's gate; no notification to oneself; no mention by a source
+  the mentioned account mutes (its `mutes`, as of the comment's block). The `@<name>`
+  grammar and its boundaries are hivemind's mention regex; whether an L1 account of the
+  name exists is lite_account's `l1_account_exists` (fork-aware, at the comment's block).
+- a reply or vote needs the parent post attested (not retracted, not deleted) when the
+  pass runs; an L1 reply that precedes the attestation of its parent is not notified.
+
+A notification is unique by `(dst_did, type, src, l1_author, permlink)`: an edit, a
+re-follow or a replayed range adds nothing; a re-vote or unvote updates the vote's row
+(score, block, date, id), so a voter has one row per post. `created_at` is the block's time.
+
+Ids are hivemind's own snowflake, `hivemind_app.notification_id(created_at, type, counter)`,
+with the lite type id = 32 + hivemind's id of the type (reply 44, reblog 46, follow 47,
+mention 48, vote 49), a range hivemind's types (1–17) never use: lite and hivemind ids never
+collide, and both order by time, so a merged list is ordered by id and one `last_id` pages
+both sources.
 
 ## Dependencies
 
@@ -146,6 +190,9 @@ under `extensions`.
 | `list_community_roles` | hivemind's roles plus the community's lite roles |
 | `get_profile` (`account=did:lite:…`) | lite_posts' profile with `metadata.profile` = the account's `set_profile` (when set) and `stats.followers` / `stats.following` from lite_social |
 | `get_ranked_posts` `tag=my`, `observer=did:lite:…` | hivemind's observer-communities selection over the DID's subscriptions (sorts created, trending, hot, payout) |
+| `account_notifications` (`account`, `min_score`, `last_id`, `limit`, `type`) | hivemind's parameters (`min_score` 0..100 default 25, `limit` 1..100 default 100, `type` an array of type names, `last_id` exclusive) and 90-day window. A DID: its `notifications` rows; an L1 account: hivemind's `bridge.account_notifications` merged with the rows to `did:hive:<account>`, by id (= date) descending. Rows are hivemind's `{id, type, score, date, msg, url}`: `msg` as hivemind's (`@<src> replied to your post`, …, an L1 source by name, a lite one by DID), `url` the post (`@did:lite:<attester>/<permlink>` for an attested post) or, for a follow, the source's profile |
+| `unread_notifications` (`account`, `min_score`) | `{lastread, unread}`. A DID: its `set_last_read` date, else its registration time, and its rows after it; an L1 account: hivemind's answer, its `unread` plus the rows to `did:hive:<account>` after hivemind's `lastread` |
+| `lookup_accounts` (`prefix`, `limit`) | the registered lite names starting with `prefix` (a `did:lite:` prefix accepted), as DIDs by name; `limit` 1..50, default 10 |
 | `get_discussion`, `get_post`, `get_ranked_posts`, `get_account_posts` (otherwise) | lite_posts' own native result, through the visibility rule |
 
 **Feed.** hivemind's feed query with lite_social's follows in place of hivemind's:
@@ -226,6 +273,11 @@ Schema `lite_social`, all registered with HAF (a fork undoes them). Identities a
   hivemind communities (hivemind's role ids; no row = guest), `set_by` the L1 actor's DID.
 - `muted_posts(community, author, permlink, set_by, notes, block_num)` — attested posts a
   community's mod muted.
+- `notifications(id, dst_did, type, src, l1_author, permlink, community, score, created_at,
+  block_num)` — PK `id`, unique `(dst_did, type, src, l1_author, permlink)`, indexes on
+  `(dst_did, id DESC)` and `(dst_did, created_at)`; `l1_author` / `permlink` hivemind's key
+  of the post (`''` for a follow). See *Notifications*.
+- `last_read(did, read_at, block_num)` — the lite accounts' read markers (`set_last_read`).
 - framework-provided `l2_seen_digests`, `l2_receipts`, `l2_multipart_parts`; and
   `app_config` (install-time configuration, not registered).
 - views for serving: `social_edges(kind, actor, target)` (every edge, `kind` named as the
