@@ -195,9 +195,6 @@ BEGIN
   VALUES ('custom_json_id', COALESCE(NULLIF(current_setting('custom.app_id', true), ''), __schema)),
          ('hivemind_app', COALESCE(current_setting('custom.hivemind_app', true), 'hivemind_app'))
   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
-
-  -- index to find our custom_jsons quickly
-  PERFORM hive.create_custom_json_type_index(ARRAY[(SELECT value FROM app_config WHERE key = 'custom_json_id')]);
 END
 $$;
 
@@ -216,6 +213,13 @@ $$;
 INSERT INTO app_config (key, value)
 VALUES ('version', COALESCE(NULLIF(current_setting('custom.version', true), ''), 'unknown'))
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+
+-- Partial index on hafd.operations for our custom_jsons. Registered with HAF rather than
+-- built here: hived's index controller builds it CONCURRENTLY (a plain CREATE INDEX would
+-- hold the lock hived's writer needs), and a request for an id not yet on chain waits
+-- until the id appears. Outside the install block so an existing deployment registers it;
+-- idempotent for an unchanged id.
+SELECT hive.register_custom_json_type_index(current_schema(), ARRAY[custom_json_id()]);
 
 -- Serving (db/lite_wrapper.sql) lists who follows a DID's blacklist / mute list. Outside the
 -- install block so an existing deployment gets it.
