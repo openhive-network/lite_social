@@ -195,9 +195,6 @@ BEGIN
   VALUES ('custom_json_id', COALESCE(NULLIF(current_setting('custom.app_id', true), ''), __schema)),
          ('hivemind_app', COALESCE(current_setting('custom.hivemind_app', true), 'hivemind_app'))
   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
-
-  -- index to find our custom_jsons quickly
-  PERFORM hive.create_custom_json_type_index(ARRAY[(SELECT value FROM app_config WHERE key = 'custom_json_id')]);
 END
 $$;
 
@@ -216,6 +213,13 @@ $$;
 INSERT INTO app_config (key, value)
 VALUES ('version', COALESCE(NULLIF(current_setting('custom.version', true), ''), 'unknown'))
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+
+-- Partial index on hafd.operations for our custom_jsons. Registered with HAF rather than
+-- built here: hived's index controller builds it CONCURRENTLY (a plain CREATE INDEX would
+-- hold the lock hived's writer needs), and a request for an id not yet on chain waits
+-- until the id appears. Outside the install block so an existing deployment registers it;
+-- idempotent for an unchanged id.
+SELECT hive.register_custom_json_type_index(current_schema(), ARRAY[custom_json_id()]);
 
 -- Serving (db/lite_wrapper.sql) lists who follows a DID's blacklist / mute list. Outside the
 -- install block so an existing deployment gets it.
@@ -389,6 +393,9 @@ $$;
 -- post hivemind holds (not deleted). An attested post's parent is read from lite_posts'
 -- own record of the gate's latest comment_operation (one lookup by operation id; an edit
 -- cannot change a comment's parent on L1), so it does not wait for hivemind's copy.
+-- The operation is read through lite_social's own operations_view, never lite_posts':
+-- HAF recreates a context's views under an exclusive lock at every attach of that
+-- context, and reading lite_posts' view after bridge_posts deadlocks with that attach.
 CREATE OR REPLACE FUNCTION is_root_post(_author TEXT, _permlink TEXT)
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -400,7 +407,7 @@ BEGIN
       WHERE bp.l1_author = _author AND bp.permlink = _permlink
         AND bp.attested_block IS NOT NULL AND bp.attested_hash = bp.current_hash
         AND bp.retracted_block IS NULL AND bp.deleted_block IS NULL
-        AND (SELECT ov.body_value->>'parent_author' FROM lite_posts.operations_view ov
+        AND (SELECT ov.body_value->>'parent_author' FROM lite_social.operations_view ov
              WHERE ov.id = bp.comment_op_id) = '')
     OR EXISTS (
       SELECT 1 FROM hivemind_app.hive_posts p
@@ -848,8 +855,9 @@ BEGIN
   SELECT bp.attested_block, bp.l1_author, bp.permlink, c.bv->>'parent_author', c.bv->>'parent_permlink', c.bv->>'body',
          'did:lite:' || bp.attester, bp.attester
   FROM lite_posts.bridge_posts bp
-  -- a point read by operation id (a join pushes no equality through the view's UNION)
-  CROSS JOIN LATERAL (SELECT ov.body_value AS bv FROM lite_posts.operations_view ov WHERE ov.id = bp.comment_op_id) c
+  -- a point read by operation id (a join pushes no equality through the view's UNION),
+  -- through lite_social's own view for the lock-order reason given at is_root_post
+  CROSS JOIN LATERAL (SELECT ov.body_value AS bv FROM lite_social.operations_view ov WHERE ov.id = bp.comment_op_id) c
   WHERE bp.attested_block BETWEEN _first_block AND _last_block AND bp.attested_hash = bp.current_hash
     AND bp.retracted_block IS NULL AND bp.deleted_block IS NULL;
 END
