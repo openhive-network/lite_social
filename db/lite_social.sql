@@ -219,7 +219,7 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 -- hold the lock hived's writer needs), and a request for an id not yet on chain waits
 -- until the id appears. Outside the install block so an existing deployment registers it;
 -- idempotent for an unchanged id.
-SELECT hive.register_custom_json_type_index(current_schema(), ARRAY[custom_json_id()]);
+SELECT hive.register_custom_json_type_index(current_schema()::TEXT, ARRAY[custom_json_id()]);
 
 -- Serving (db/lite_wrapper.sql) lists who follows a DID's blacklist / mute list. Outside the
 -- install block so an existing deployment gets it.
