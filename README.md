@@ -162,6 +162,15 @@ refuses and says so. Then run the loop (the usual HAF app pattern):
 CALL lite_social.main('lite_social');
 ```
 
+The context syncs in stages: `MASSIVE_PROCESSING` (ranges of up to 10000 blocks while it is
+more than 101 blocks behind head) and `live` near head; a range yields what processing it
+block by block does. It also opts into HAF early block processing, so where hived runs with
+`psql-massive-index-policy = keep-monotonic` it may process while hived replays, still held
+at its dependencies' committed block. HAF has no API to change a context's stages, so for a
+context created before they were declared (it then advances one block per iteration) a
+reinstall over it sets them; nothing else is touched, and the loop picks them up on its next
+iteration.
+
 The install also applies `db/lite_wrapper.sql` and registers lite_social with lite_posts'
 serving seam (`lite_posts.register_intercept_extension('lite_social', 'intercept',
 'extension_info', 100)`; idempotent, a reinstall re-registers). Give lite_posts' install the
