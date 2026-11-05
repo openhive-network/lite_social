@@ -35,8 +35,8 @@ receipts (status and message of every L2 tx, in order):
              released, the loop drives to head.
   batch    : a mix of the ops whose outcome depends on earlier ops of the same range, sent
              before lite_social processes any of their blocks and processed as ONE range
-             (the context given a batching stage, as lite_posts' phase 6 does): the same
-             outcome as block by block.
+             (the installed stages, their massive stage moved 2 blocks from head for the
+             testnet): the same outcome as block by block.
   serving  : the lite.* social methods through lite_posts.intercept, over the stand-in's
              canned posts, feed cache, follow tables, subscriptions and roles (bob unmutes
              alice, mod1 mutes alice in hive-100001 first): alice's blog (own roots +
@@ -61,7 +61,9 @@ receipts (status and message of every L2 tx, in order):
              mod1 (hivemind's canned rows merged by date, last_id paging at every page size,
              type and min_score), an unvote updating the vote's row; unread_notifications, the
              set_last_read op (current, future, malformed, L1 actor, an older date);
-             lookup_accounts; the three through the hivemind role.
+             lookup_accounts; the three through the hivemind role. Last, carol mutes
+             initminer, is mentioned by it, unmutes it and is mentioned again, all in one
+             massive range: only the second mention notifies, as block by block.
 
 Env (run_e2e_test.sh copies this file into the HAF tree, so paths come from the
 environment): LITE_SOCIAL_DIR, LITE_POSTS_DIR, LITE_ACCOUNT_DIR, L2_FRAMEWORK_DIR, and the
@@ -181,6 +183,28 @@ def dependency_limit(session) -> int:
 
 def current_block(session, context: str) -> int:
     return session.execute(text("SELECT hive.app_get_current_block_num(:c)"), {"c": context}).scalar()
+
+
+def drive_in_one_range(session: Session, haf_node: Any, init_node: tt.InitNode, since: int, head: int) -> None:
+    """lite_social from `since` (where it stands) to `head` as one massive-processing range:
+    HAF has `head` irreversible (a massive stage processes irreversible blocks only) and the
+    dependencies are at `head` before lite_social runs."""
+    init_node.wait_for_irreversible_block(head)
+    haf_node.wait_for_block_with_number(head)
+    for _ in range(120):
+        if (session.execute(text("SELECT hive.app_get_irreversible_block()")).scalar() or 0) >= head:
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError(f"HAF irreversible block did not reach {head}")
+    drive_deps_to_head(haf_node, head)
+    assert current_block(session, LS_SCHEMA) == since
+    _run_loop(haf_node.database_url, LS_SCHEMA, head)
+    assert current_block(session, LS_SCHEMA) == head
+    # the loop stops at `head` before analysing the stages again: the last range's stage
+    assert session.execute(text(
+        "SELECT ((loop).current_stage).name, (loop).size_of_blocks_batch, (loop).current_batch_end"
+        " FROM hafd.contexts WHERE name = :c"), {"c": LS_SCHEMA}).one() == ("MASSIVE_PROCESSING", 10000, head)
 
 
 def fill_hivemind_stub(session) -> None:
@@ -445,6 +469,7 @@ class Phase:
         self.session, self.sign, self.wallet, self.relay = session, sign, wallet, relay
         self.expiration = future_iso(init_node)
         self.items: list[tuple[str, str, tuple[str, str | None]]] = []   # label, json, receipt
+        self._sent = 0
 
     def add(self, label: str, operation: dict, key: str, expect=APPLIED) -> None:
         tx = signed_tx(self.session, self.sign, LS, [operation], self.expiration, [key],
@@ -452,9 +477,11 @@ class Phase:
         self.items.append((label, json.dumps(tx), expect))
 
     def broadcast(self) -> None:
-        for i in range(0, len(self.items), 5):
+        """The txs added since the last broadcast."""
+        new, self._sent = self.items[self._sent:], len(self.items)
+        for i in range(0, len(new), 5):
             self.wallet.send([CustomJsonOperation(required_auths=[], required_posting_auths=[self.relay],
-                                                  id_=LS, json_=body) for _, body, _ in self.items[i:i + 5]],
+                                                  id_=LS, json_=body) for _, body, _ in new[i:i + 5]],
                              broadcast=True, blocking=True)
 
     def check(self, after_block: int) -> dict[str, int]:
@@ -482,6 +509,10 @@ def test_lite_social(haf_node, record_property):
     deps = [d for (d,) in session.execute(text(
         "SELECT depends_on FROM hafd.application_dependencies WHERE application = 'lite_social' ORDER BY 1")).fetchall()]
     assert deps == ["hivemind_app", "l2", "lite_account", "lite_posts"]
+    assert session.execute(text(
+        "SELECT array_agg((s).name || ':' || (s).min_head_block_distance || ':' || (s).blocks_limit_in_group)"
+        " FROM hafd.contexts c CROSS JOIN LATERAL unnest(c.stages) s WHERE c.name = :c"),
+        {"c": LS_SCHEMA}).scalar() == ["MASSIVE_PROCESSING:101:10000", "live:0:1"]
     fill_hivemind_stub(session)
 
     wallet = tt.Wallet(attach_to=init_node)
@@ -762,29 +793,15 @@ def test_lite_social(haf_node, record_property):
     init_node.wait_number_of_blocks(1)
     h5 = init_node.get_last_block_number()
 
-    # a batching stage processes irreversible blocks only: wait until HAF has them
-    init_node.wait_for_irreversible_block(h5)
-    haf_node.wait_for_block_with_number(h5)
-    for _ in range(120):
-        if (session.execute(text("SELECT hive.app_get_irreversible_block()")).scalar() or 0) >= h5:
-            break
-        time.sleep(1)
-    else:
-        raise AssertionError("HAF irreversible block did not reach h5")
-    drive_deps_to_head(haf_node, h5)
-    assert current_block(session, LS_SCHEMA) == h4
+    # the installed stages process massively from 101 blocks behind head; the testnet's
+    # ranges are shorter, so from here on 2 blocks behind head
     session.execute(text("""
         UPDATE hafd.contexts
         SET stages = ARRAY[hive.stage('MASSIVE_PROCESSING', 2, 10000, '10 seconds'),
                            hafd.live_stage()]::hafd.application_stages
         WHERE name = :c"""), {"c": LS_SCHEMA})
     session.commit()
-    _run_loop(haf_node.database_url, LS_SCHEMA, h5)
-    stages_used = session.execute(text(
-        "SELECT array_agg(application_stage::text) FROM hafd.contexts_log "
-        "WHERE context_name = :c AND event_type = 'STATE_CHANGED' AND application_block >= :b"),
-        {"c": LS_SCHEMA, "b": h4}).scalar() or []
-    assert "MASSIVE_PROCESSING" in stages_used, stages_used
+    drive_in_one_range(session, haf_node, init_node, h4, h5)
 
     b = p.check(h4)
     state["follows"] |= {(im, alice, b["f-ia"]), (bob, im, b["f-bi"])}
@@ -1347,3 +1364,29 @@ def notifications(session: Session, haf_node: Any, wallet: tt.Wallet, init_node:
              f"SELECT lite_posts.intercept('lite', '{m}', '{json.dumps(a)}')::text;" for m, a in calls)],
         capture_output=True, text=True, check=True).stdout.splitlines()
     assert [json.loads(line) for line in as_role] == [intercept(session, m, a) for m, a in calls], as_role
+
+    # ===================================================================== #
+    # one range: carol mutes initminer, initminer mentions carol, carol unmutes initminer
+    # and initminer mentions carol again, in blocks lite_social then processes as ONE
+    # massive range. As block by block, the mention while muted notifies nothing.
+    # ===================================================================== #
+    since = current_block(session, LS_SCHEMA)
+    p = phase()
+    p.add("m-ci", op("mute", carol, target=im), key["carol"])
+    p.broadcast()
+    init_node.wait_number_of_blocks(2)
+    wallet.api.post_comment("initminer", "n-muted", "initminer", "n-root", TITLE, "hi @did:lite:carol", meta)
+    init_node.wait_number_of_blocks(2)
+    p.add("um-ci", op("unmute", carol, target=im), key["carol"])
+    p.broadcast()
+    init_node.wait_number_of_blocks(2)
+    wallet.api.post_comment("initminer", "n-unmuted", "initminer", "n-root", TITLE, "hi @did:lite:carol", meta)
+    init_node.wait_number_of_blocks(1)
+    head = init_node.get_last_block_number()
+    drive_in_one_range(session, haf_node, init_node, since, head)
+    b = p.check(since)
+    assert b["m-ci"] < b["um-ci"]
+    assert session.execute(text("SELECT count(*) FROM lite_social.mutes WHERE observer = :c"),
+                           {"c": carol}).scalar() == 0
+    rows |= {(carol, "mention", im, "initminer", "n-unmuted", 25)}
+    assert notification_rows(session) == rows

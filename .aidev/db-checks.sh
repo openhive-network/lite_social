@@ -59,12 +59,33 @@ step_install() {
     [ "$(psql "$db_url" -v ON_ERROR_STOP=on -tAc \
         "SELECT lite_posts.intercept('lite', 'get_info', '{}')->'apps'->>'social'")" = "lite_social" ] || {
         echo "lite.get_info does not list apps.social after the install"; return 1; }
+    # The context syncs in massive ranges far from head and live near it, and processes
+    # blocks while hived replays when HAF offers that.
+    [ "$(context_stages)" = "MASSIVE_PROCESSING:101:10000,live:0:1" ] || {
+        context_stages; echo "unexpected synchronization stages after a fresh install"; return 1; }
+    [ "$(psql "$db_url" -v ON_ERROR_STOP=on -tAc \
+        "SELECT to_regprocedure('hive.app_context_set_early_block_processing(hive.contexts_group, boolean)') IS NULL
+                OR (to_jsonb(c)->>'early_block_processing')::boolean
+         FROM hafd.contexts c WHERE c.name = 'lite_social'")" = "t" ] || {
+        echo "lite_social did not opt into early block processing"; return 1; }
     # Reinstall over installed dependencies (what a haf_api_node `up` does): it must
-    # notice the context and skip, not fail.
+    # notice the context and skip, not fail -- and give a context created without
+    # stages (an install from before they were declared) the stages.
+    psql "$db_url" -v ON_ERROR_STOP=on -qc "UPDATE hafd.contexts SET stages = NULL WHERE name = 'lite_social'" || return 1
     scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-again.log" 2>&1 || {
         cat "$out/install-again.log"; echo "second install failed"; return 1; }
     grep -q 'already exists' "$out/install-again.log" || {
         cat "$out/install-again.log"; echo "second install did not report the existing context"; return 1; }
+    [ "$(context_stages)" = "MASSIVE_PROCESSING:101:10000,live:0:1" ] || {
+        context_stages; echo "the reinstall did not give the existing context its stages"; return 1; }
+}
+
+context_stages() {  # lite_social's stages as name:min_head_block_distance:blocks_limit_in_group, in order
+    psql "$db_url" -v ON_ERROR_STOP=on -tAc \
+        "SELECT string_agg(format('%s:%s:%s', s.name, s.min_head_block_distance, s.blocks_limit_in_group), ',' ORDER BY s.ord)
+         FROM hafd.contexts c CROSS JOIN LATERAL unnest(c.stages) WITH ORDINALITY AS s(name, min_head_block_distance,
+              blocks_limit_in_group, processing_alarm_threshold, ord)
+         WHERE c.name = 'lite_social'"
 }
 
 step_e2e() {
