@@ -497,7 +497,7 @@ class Phase:
 # --------------------------------------------------------------------------- #
 # test
 # --------------------------------------------------------------------------- #
-def test_lite_social(haf_node, record_property):
+def test_lite_social(haf_node, record_property) -> None:
     init_node = tt.InitNode()
     apply_block_log_type_to_monolithic_workaround(init_node)
     init_node.run()
