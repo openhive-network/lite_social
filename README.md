@@ -203,6 +203,7 @@ under `extensions`.
 | `unread_notifications` (`account`, `min_score`) | `{lastread, unread}`. A DID: its `set_last_read` date, else its registration time, and its rows after it; an L1 account: hivemind's answer, its `unread` plus the rows to `did:hive:<account>` after hivemind's `lastread` |
 | `lookup_accounts` (`prefix`, `limit`) | the registered lite names starting with `prefix` (a `did:lite:` prefix accepted), as DIDs by name; `limit` 1..50, default 10 |
 | `get_discussion`, `get_post`, `get_ranked_posts`, `get_account_posts` (otherwise) | lite_posts' own native result, through the visibility rule |
+| `get_discussion_v2`, `get_post_v2`, `get_ranked_posts_v2`, `get_account_posts_v2` | each exactly as its counterpart above (the same social paths, the same visibility rule, the same posts in the same order), plus `top_votes` (0..10, refused by the full forms), in hivemind's vote-free shape: every hivemind and lite_posts call made in hivemind's votes mode 1, so no `active_votes`; `observer_vote` is the observer's vote for an L1 observer hivemind knows, null for a DID (and in a DID's feed) |
 
 **Feed.** hivemind's feed query with lite_social's follows in place of hivemind's:
 `hive_feed_cache` rows of the L1 accounts the DID follows, the current attested root posts

@@ -45,8 +45,10 @@ receipts (status and message of every L2 tx, in order):
              alice's attested root, a lite cursor), followers / following / counts of alice
              and initminer for every type, subscribers / subscriptions / get_community /
              roles, get_profile, tag=my, the community mute (gray + hide + reason 16 in that
-             community only); then alice mutes bob and bob mutes initminer: alice as observer
-             loses both in get_discussion / get_ranked_posts / her feed. get_info, a
+             community only), the vote-free _v2 form of each (the same posts, no
+             active_votes, observer_vote, top_votes); then alice mutes bob and bob mutes
+             initminer: alice as observer loses both in get_discussion / get_ranked_posts /
+             her feed, in the _v2 forms too. get_info, a
              lite_posts reinstall, install_app.sh --hivemind-role (a fresh connection as the
              role), and no unbounded hafd.blocks scan behind the block times served.
   notify   : notifications (the exact table after each step) and their serving. The earlier
@@ -425,6 +427,32 @@ def sql_json(session, query: str, params: dict | None = None):
 
 def keys(posts: list[dict]) -> list[tuple[str, str]]:
     return [(p["author"], p["permlink"]) for p in posts]
+
+
+# the active_votes set_canned_votes gives every canned post, and their top_votes order
+VOTES = [{"voter": "initminer", "rshares": 500, "percent": 5000}, {"voter": "mod1", "rshares": -900, "percent": -10000},
+         {"voter": "admin1", "rshares": 10, "percent": 100}]
+TOP_VOTES = [VOTES[1], VOTES[0], VOTES[2]]
+
+
+def set_canned_votes(session: Session, votes: list[dict[str, Any]] | None) -> None:
+    """Every canned post with `votes` as its active_votes (stats.total_votes their count), or without."""
+    if votes is None:
+        session.execute(text("UPDATE hivemind_endpoints.stub_posts SET post = (post - 'active_votes')"
+                             " || jsonb_build_object('stats', (post->'stats') - 'total_votes')"))
+    else:
+        session.execute(text("UPDATE hivemind_endpoints.stub_posts SET post = post || jsonb_build_object("
+                             "'active_votes', CAST(:v AS jsonb),"
+                             " 'stats', post->'stats' || jsonb_build_object('total_votes', CAST(:n AS int)))"),
+                        {"v": json.dumps(votes), "n": len(votes)})
+    session.commit()
+
+
+def vote_free(post: dict[str, Any], observer_vote: dict[str, int] | None = None,
+              top: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """hivemind's vote-free (_v2) shape of a full-form post."""
+    out = {**{k: v for k, v in post.items() if k != "active_votes"}, "observer_vote": observer_vote}
+    return out if top is None else {**out, "top_votes": top}
 
 
 def unbounded_block_scans(session, query: str, params: dict) -> list[dict]:
@@ -1014,6 +1042,41 @@ def serve(session, haf_node, phase, drive, state: dict[str, set[tuple]], key: di
     session.commit()
     assert intercept(session, "get_post", {"author": alice, "permlink": "lite-root"}) == alice_root
 
+    # The vote-free _v2 forms: the same social paths and visibility in hivemind's votes mode 1,
+    # so the full form's posts in its order, without active_votes; observer_vote is an L1
+    # observer's vote (null for a DID, and for the DID whose feed it is), top_votes on request
+    set_canned_votes(session, VOTES)
+    im_vote, mod1_vote = {"rshares": 500, "percent": 5000}, {"rshares": -900, "percent": -10000}
+
+    def assert_v2(params: dict[str, Any], observer_vote: dict[str, int] | None, top: int | None = None,
+                  method: str = "get_account_posts") -> None:
+        full = intercept(session, method, params)
+        v2 = intercept(session, method + "_v2", params if top is None else {**params, "top_votes": top})
+        assert full and all(p_["active_votes"] == VOTES for p_ in full), full
+        assert v2 == [vote_free(p_, observer_vote, None if top is None else TOP_VOTES[:top]) for p_ in full], \
+            (method, params, v2)
+        assert all("active_votes" not in p_ and p_["stats"]["total_votes"] == len(VOTES) for p_ in v2), v2
+
+    assert keys(intercept(session, "get_account_posts", blog)) == [("initminer", "l1-root"), (alice, "lite-root")]
+    assert_v2(blog, None)
+    assert_v2({**blog, "observer": "initminer"}, im_vote, 2)
+    assert_v2({**blog, "observer": "nobody"}, None)   # not an account hivemind knows: no vote
+    assert_v2({**feed, "observer": "initminer"}, None, 1)
+    assert keys(intercept(session, "get_account_posts", im_feed)) == \
+        [("mod1", "m-post"), (alice, "lite-root"), ("mod1", "m-old")]
+    assert_v2({**im_feed, "observer": "mod1"}, mod1_vote, 3)
+    assert_v2({**im_feed, "limit": 1, "start_author": "mod1", "start_permlink": "m-post"}, None)
+    assert_v2(my, None, 1, "get_ranked_posts")
+    assert_v2({"sort": "created", "observer": "initminer"}, im_vote, None, "get_ranked_posts")
+    # top_votes: 0..10 on the _v2 forms only
+    for call, out_of_range in ((blog, 11), (feed, -1), (im_feed, 11), (my, -1)):
+        method = "get_ranked_posts" if call is my else "get_account_posts"
+        assert intercept_error(session, method + "_v2", {**call, "top_votes": out_of_range})["message"] == \
+            f"Assert Exception:top_votes = {out_of_range} outside valid range [0:10]", call
+        assert intercept_error(session, method, {**call, "top_votes": 1})["message"] == \
+            "Assert Exception:got an unexpected keyword argument 'top_votes'", call
+    set_canned_votes(session, None)
+
     # ===================================================================== #
     # Phase 7 -- a DID observer: alice mutes bob (and so unfollows him); bob mutes initminer,
     # and alice follows bob's mute list.
@@ -1037,6 +1100,13 @@ def serve(session, haf_node, phase, drive, state: dict[str, set[tuple]], key: di
     assert intercept(session, "get_discussion", {**thread, **seen_by_alice}) == \
         {"mod1/m-reply": {**m_reply, "parent_author": bob}}
     assert intercept(session, "get_post", {**thread, **seen_by_alice})["stats"] == {"gray": True, "hide": False}
+    # the same in the _v2 forms
+    assert intercept(session, "get_ranked_posts_v2", {"sort": "created", **seen_by_alice}) == \
+        [vote_free(p_) for p_ in (alice_root, m_post, m_old)]
+    assert intercept(session, "get_discussion_v2", {**thread, **seen_by_alice}) == \
+        {"mod1/m-reply": vote_free({**m_reply, "parent_author": bob})}
+    assert intercept(session, "get_post_v2", {**thread, **seen_by_alice}) == \
+        vote_free({**bob_post, "stats": {"gray": True, "hide": False}})
     assert intercept(session, "get_account_posts", feed) == []   # bob unfollowed, initminer muted through bob's list
     assert intercept(session, "get_followers", {"account": bob, "type": "ignore"}) == rows(bob, [alice], "ignore", True)
     assert intercept(session, "get_followers", {"account": "initminer", "type": "ignore"}) == \
@@ -1046,11 +1116,13 @@ def serve(session, haf_node, phase, drive, state: dict[str, set[tuple]], key: di
 
     # get_info: lite_posts' probe lists the social methods and apps.social
     info = intercept(session, "get_info", {})
+    v2_methods = ["get_discussion_v2", "get_post_v2", "get_ranked_posts_v2", "get_account_posts_v2"]
     assert info["methods"] == ["get_discussion", "get_post", "get_ranked_posts", "get_account_posts", "get_profile",
-                               "get_followers", "get_following", "get_follow_count", "list_subscribers",
+                               *v2_methods, "get_followers", "get_following", "get_follow_count", "list_subscribers",
                                "list_all_subscriptions", "get_community", "list_community_roles",
                                "account_notifications", "unread_notifications", "lookup_accounts"], info
     assert info["apps"] == {"posts": LP, "social": LS}, info
+    assert set(v2_methods) <= set(sql_json(session, "lite_social.extension_info()->'methods'"))   # served here too
     version = session.execute(text("SELECT value FROM lite_social.app_config WHERE key = 'version'")).scalar()
     assert info["extensions"] == [{"schema": "lite_social", "version": version}], info
     # not ours: NULL, before any table is read
@@ -1073,7 +1145,7 @@ def serve(session, haf_node, phase, drive, state: dict[str, set[tuple]], key: di
                               "--hivemind-role=no_such_role"], capture_output=True, text=True, check=True)
     assert "role no_such_role does not exist: no lite_social grants" in missing.stderr, missing.stderr
     calls = [("get_followers", {"account": alice}), ("list_subscribers", {"community": COMMUNITY}),
-             ("get_account_posts", blog), ("get_profile", {"account": alice}),
+             ("get_account_posts", blog), ("get_account_posts_v2", blog), ("get_profile", {"account": alice}),
              ("get_ranked_posts", {"sort": "created", **seen_by_alice})]
     as_role = subprocess.run(
         ["psql", url, "-v", "ON_ERROR_STOP=on", "-qtA", "-c",
