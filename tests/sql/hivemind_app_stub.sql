@@ -15,7 +15,9 @@
 -- own stub (its test's HIVEMIND_STUB_SQL): the endpoints return canned post objects from
 -- hivemind_endpoints.stub_posts (the same post shape), validate arguments as hivemind does
 -- (an unknown keyword is refused, account-position arguments take no DID), and raise
--- hivemind's JSON-RPC error shape. A canned post is added with stub_add_post, which also
+-- hivemind's JSON-RPC error shape. In votes mode 1 (the *_v2 methods) the post endpoints
+-- take top_votes and return hivemind's vote-free shape built from a canned post's
+-- active_votes (stub_votes, as lite_posts' stub). A canned post is added with stub_add_post, which also
 -- indexes it into hive_accounts / hive_permlink_data / hive_posts (post id = 1000 - ord,
 -- unless hivemind already holds the post), so the views, the feed cache and the lookups see
 -- it. The follow lists, counts, subscribers, roles and the feed are computed from the
@@ -513,41 +515,87 @@ BEGIN
   RETURN __post;
 END $f$;
 
+-- hivemind's argument list for a votes mode: _votes_mode 1 (the *_v2 methods) takes
+-- top_votes, at hivemind's position (before the args in _after)
+CREATE OR REPLACE FUNCTION hivemind_endpoints.stub_args(_args TEXT[], _votes_mode SMALLINT, _after TEXT[])
+RETURNS TEXT[] LANGUAGE sql IMMUTABLE AS $f$
+  SELECT CASE WHEN _votes_mode = 0 THEN _args
+              ELSE ARRAY(SELECT a FROM unnest(_args) a WHERE NOT a = ANY(_after)) || 'top_votes'::TEXT
+                   || ARRAY(SELECT a FROM unnest(_args) WITH ORDINALITY u(a, o) WHERE a = ANY(_after) ORDER BY o) END $f$;
+
+-- hivemind's vote-free post shape for _votes_mode 1, from the canned active_votes
+-- ({voter, rshares, percent}): active_votes goes, observer_vote is the observer's vote (null
+-- when none), top_votes (0..10, validated as hivemind does) the largest |rshares| first
+CREATE OR REPLACE FUNCTION hivemind_endpoints.stub_votes(_post JSONB, _params JSONB, _votes_mode SMALLINT)
+RETURNS JSONB LANGUAGE plpgsql IMMUTABLE AS $f$
+DECLARE
+  __top INT;
+  __votes JSONB := COALESCE(_post->'active_votes', '[]');
+BEGIN
+  IF _votes_mode = 0 OR _post IS NULL THEN
+    RETURN _post;
+  END IF;
+  __top := hivemind_postgrest_utilities.valid_number(
+    hivemind_postgrest_utilities.parse_integer_argument_from_json(_params, 'top_votes', False), 0, 0, 10, 'top_votes');
+  _post := (_post - 'active_votes') || jsonb_build_object('observer_vote',
+    (SELECT jsonb_build_object('rshares', v->'rshares', 'percent', v->'percent')
+     FROM jsonb_array_elements(__votes) v WHERE v->>'voter' = _params->>'observer' LIMIT 1));
+  IF __top > 0 THEN
+    _post := _post || jsonb_build_object('top_votes', COALESCE((
+      SELECT jsonb_agg(t.v ORDER BY t.o) FROM (
+        SELECT jsonb_build_object('voter', v->'voter', 'rshares', v->'rshares', 'percent', v->'percent') AS v,
+               row_number() OVER (ORDER BY abs((v->>'rshares')::BIGINT) DESC, v->>'voter') AS o
+        FROM jsonb_array_elements(__votes) v) t
+      WHERE t.o <= __top), '[]'));
+  END IF;
+  RETURN _post;
+END $f$;
+
+-- each canned post in _posts (a JSONB array) in the votes mode's shape
+CREATE OR REPLACE FUNCTION hivemind_endpoints.stub_votes_all(_posts JSONB, _params JSONB, _votes_mode SMALLINT)
+RETURNS JSONB LANGUAGE sql IMMUTABLE AS $f$
+  SELECT COALESCE(jsonb_agg(hivemind_endpoints.stub_votes(p.post, _params, _votes_mode) ORDER BY p.ord), '[]')
+  FROM jsonb_array_elements(_posts) WITH ORDINALITY AS p(post, ord) $f$;
+
 CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_post(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params,
+  hivemind_endpoints.stub_args(ARRAY['author', 'permlink', 'observer'], _votes_mode, '{}'));
 BEGIN
-  RETURN hivemind_endpoints.stub_post(hivemind_endpoints.stub_validate(_params, ARRAY['author', 'permlink', 'observer']));
+  RETURN hivemind_endpoints.stub_votes(hivemind_endpoints.stub_post(__p), __p, _votes_mode);
 END $f$;
 
 CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_discussion(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
-DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params, ARRAY['author', 'permlink', 'observer', 'muted_reasons_filter']);
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params,
+  hivemind_endpoints.stub_args(ARRAY['author', 'permlink', 'observer', 'muted_reasons_filter'], _votes_mode, '{}'));
 BEGIN
   PERFORM hivemind_endpoints.stub_post(__p);
-  RETURN (SELECT jsonb_object_agg((post->>'author') || '/' || (post->>'permlink'), post)
+  RETURN (SELECT jsonb_object_agg((post->>'author') || '/' || (post->>'permlink'), hivemind_endpoints.stub_votes(post, __p, _votes_mode))
           FROM hivemind_endpoints.stub_posts WHERE root = (__p->>'author') || '/' || (__p->>'permlink'));
 END $f$;
 
 CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_ranked_posts(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
-DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params,
-  ARRAY['sort', 'start_author', 'start_permlink', 'limit', 'tag', 'observer', 'muted_reasons_filter', 'truncate_body']);
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params, hivemind_endpoints.stub_args(
+  ARRAY['sort', 'start_author', 'start_permlink', 'limit', 'tag', 'observer', 'muted_reasons_filter', 'truncate_body'], _votes_mode, '{truncate_body}'));
 BEGIN
   IF __p->>'tag' = 'my' AND COALESCE(__p->>'observer', '') = '' THEN
     PERFORM hivemind_postgrest_utilities.invalid_account_exception('invalid account (not specified)');
   END IF;
-  RETURN hivemind_endpoints.stub_ranked(__p, NULL);
+  RETURN hivemind_endpoints.stub_votes_all(hivemind_endpoints.stub_ranked(__p, NULL), __p, _votes_mode);
 END $f$;
 
 CREATE OR REPLACE FUNCTION hivemind_endpoints.bridge_api_get_account_posts(_params JSONB, _votes_mode SMALLINT DEFAULT 0)
 RETURNS JSONB LANGUAGE plpgsql STABLE AS $f$
-DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params,
-  ARRAY['sort', 'account', 'start_author', 'start_permlink', 'limit', 'observer', 'truncate_body', 'include_own', 'community']);
+DECLARE __p JSONB := hivemind_endpoints.stub_validate(_params, hivemind_endpoints.stub_args(
+  ARRAY['sort', 'account', 'start_author', 'start_permlink', 'limit', 'observer', 'truncate_body', 'include_own', 'community'],
+  _votes_mode, '{truncate_body, include_own, community}'));
 BEGIN
   IF __p->>'sort' = 'feed' THEN
-    RETURN hivemind_endpoints.stub_feed(__p);
+    RETURN hivemind_endpoints.stub_votes_all(hivemind_endpoints.stub_feed(__p), __p, _votes_mode);
   END IF;
-  RETURN hivemind_endpoints.stub_ranked(__p, __p->>'account');
+  RETURN hivemind_endpoints.stub_votes_all(hivemind_endpoints.stub_ranked(__p, __p->>'account'), __p, _votes_mode);
 END $f$;
 
 -- a profile for any account hivemind knows; hivemind's error for anyone else
