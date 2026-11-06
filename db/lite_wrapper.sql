@@ -24,9 +24,22 @@
 --
 -- The feed window is hivemind's: entries newer than hivemind_app.block_before_head('1 month').
 --
+-- Votes: each post call also has its vote-free `_v2` form (lite_posts' `lite.*_v2`, the
+-- counterpart's parameters plus `top_votes`), served by the same paths and the same
+-- visibility rule with hivemind's votes mode 1 for every hivemind and lite_posts call they
+-- make, so the posts and their order are the counterpart's, in hivemind's vote-free shape.
+--
 -- Everything referencing hivemind or lite_posts' serving functions is PL/pgSQL, resolved
 -- when called; the hivemind_endpoints / hivemind_postgrest_utilities signatures used are
 -- hivemind's own (hive/db/sql_scripts/postgrest).
+
+DROP FUNCTION IF EXISTS lite_social.render_refs(JSONB, INT);
+DROP FUNCTION IF EXISTS lite_social.lite_page_args(JSONB);
+DROP FUNCTION IF EXISTS lite_social.lite_blog(JSONB);
+DROP FUNCTION IF EXISTS lite_social.lite_feed(JSONB);
+DROP FUNCTION IF EXISTS lite_social.l1_feed(JSONB);
+DROP FUNCTION IF EXISTS lite_social.my_ranked_posts(JSONB, TEXT);
+DROP FUNCTION IF EXISTS lite_social.serve_posts(TEXT, JSONB);
 
 -- An identity as lite_social stores it: a DID as is, an L1 name as did:hive:<name>.
 CREATE OR REPLACE FUNCTION lite_social.as_did(_name TEXT)
@@ -228,12 +241,33 @@ BEGIN
 END
 $$;
 
+-- What a post lite_social renders itself is fetched with besides author and permlink, for
+-- hivemind's _votes_mode: nothing for 0; for 1 (the _v2 forms) top_votes from _p, validated
+-- 0..10 as hivemind does, and _observer when it is an L1 account hivemind knows (a DID
+-- cannot have voted, so its observer_vote stays null).
+CREATE OR REPLACE FUNCTION lite_social.vote_args(_p JSONB, _votes_mode SMALLINT, _observer TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+AS $$
+BEGIN
+  IF _votes_mode = 0 THEN
+    RETURN '{}'::JSONB;
+  END IF;
+  RETURN jsonb_build_object('top_votes', hivemind_postgrest_utilities.valid_number(
+           hivemind_postgrest_utilities.parse_integer_argument_from_json(_p, 'top_votes', False), 0, 0, 10, 'top_votes'))
+    || CASE WHEN _observer NOT LIKE 'did:%' AND COALESCE(hivemind_postgrest_utilities.find_account_id(_observer, False), 0) <> 0
+            THEN jsonb_build_object('observer', _observer) ELSE '{}'::JSONB END;
+END
+$$;
+
 -- hivemind's post objects for _refs (a JSONB array of {"author", "permlink", "by"} in
 -- output order: hivemind's names of an L1 post or of an attested post's gate), the body
 -- cut to _truncate characters when positive, rendered native by lite_posts. "by" lists the
 -- identities that put the post in the list; those other than the rendered author become
 -- reblogged_by (sorted, L1 accounts by name as hivemind names them; omitted when none).
-CREATE OR REPLACE FUNCTION lite_social.render_refs(_refs JSONB, _truncate INT)
+-- Each post is fetched in _votes_mode with the arguments _votes (lite_social.vote_args).
+CREATE OR REPLACE FUNCTION lite_social.render_refs(_refs JSONB, _truncate INT, _votes_mode SMALLINT, _votes JSONB)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
@@ -250,7 +284,8 @@ BEGIN
   INTO __posts
   FROM (
     SELECT x.ord, hivemind_endpoints.bridge_api_get_post(
-                    jsonb_build_object('author', x.ref->>'author', 'permlink', x.ref->>'permlink')) AS post
+                    jsonb_build_object('author', x.ref->>'author', 'permlink', x.ref->>'permlink') || _votes,
+                    _votes_mode) AS post
     FROM jsonb_array_elements(_refs) WITH ORDINALITY AS x(ref, ord)
   ) r;
   __posts := lite_posts.render_posts(__posts, True);
@@ -271,15 +306,19 @@ $$;
 -- lite.get_account_posts' arguments for account = did:lite:<name> (named parameters), as
 -- lite_posts.lite_account_posts validates them: start_author may be a DID (translated to
 -- the gate), include_own and community are refused, an unregistered lite name gets
--- hivemind's unknown-account error. post_id is the cursor's hivemind post id (0: none).
-CREATE OR REPLACE FUNCTION lite_social.lite_page_args(_params JSONB, OUT lim INT, OUT truncate_body INT, OUT post_id INT)
+-- hivemind's unknown-account error, top_votes is taken in _votes_mode 1 only. post_id is
+-- the cursor's hivemind post id (0: none); votes the vote_args of the call's observer.
+CREATE OR REPLACE FUNCTION lite_social.lite_page_args(_params JSONB, _votes_mode SMALLINT,
+  OUT lim INT, OUT truncate_body INT, OUT post_id INT, OUT votes JSONB)
 LANGUAGE plpgsql
 STABLE
 AS $$
 DECLARE
   __max INT := hivemind_postgrest_utilities.get_max_posts_per_call_limit();
-  __p   JSONB := hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params - 'account'),
-    '{"sort": "string", "account": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "observer": "string", "truncate_body": "number", "include_own": "boolean", "community": "string"}'::JSON,
+  __p   JSONB := hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params - 'account'), (CASE WHEN _votes_mode = 0
+    THEN '{"sort": "string", "account": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "observer": "string", "truncate_body": "number", "include_own": "boolean", "community": "string"}'
+    ELSE '{"sort": "string", "account": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "observer": "string", "top_votes": "number", "truncate_body": "number", "include_own": "boolean", "community": "string"}'
+    END)::JSON,
     1, '{"start_permlink": "permlink must be string"}'::JSONB);
 BEGIN
   IF __p->>'include_own' IS NOT NULL THEN
@@ -292,6 +331,7 @@ BEGIN
     hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'limit', False), least(20, __max), 1, __max, 'limit');
   truncate_body := hivemind_postgrest_utilities.valid_number(
     hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'truncate_body', False), 0, 0, NULL, 'truncate_body');
+  votes := lite_social.vote_args(__p, _votes_mode, __p->>'observer');
   post_id := hivemind_postgrest_utilities.find_comment_id(
     COALESCE(__p->>'start_author', ''), COALESCE(__p->>'start_permlink', ''), True);
 END
@@ -301,7 +341,7 @@ $$;
 -- (at their attestation block) and its reblogs (at the reblog's block), newest by block
 -- first (then post id); a post both is listed once, as the author's own. The cursor pages
 -- strictly below its entry; a cursor not in the blog yields nothing, as in hivemind.
-CREATE OR REPLACE FUNCTION lite_social.lite_blog(_params JSONB)
+CREATE OR REPLACE FUNCTION lite_social.lite_blog(_params JSONB, _votes_mode SMALLINT)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
@@ -312,7 +352,7 @@ DECLARE
   __a    RECORD;
   __refs JSONB;
 BEGIN
-  SELECT * INTO __a FROM lite_social.lite_page_args(_params);
+  SELECT * INTO __a FROM lite_social.lite_page_args(_params, _votes_mode);
   WITH entries AS MATERIALIZED (
     SELECT DISTINCT ON (e.post_id) e.post_id, e.block_num, e.author, e.permlink, e.reblog
     FROM (
@@ -343,7 +383,7 @@ BEGIN
     ORDER BY e.block_num DESC, e.post_id DESC
     LIMIT __a.lim
   ) pg;
-  RETURN lite_social.render_refs(__refs, __a.truncate_body);
+  RETURN lite_social.render_refs(__refs, __a.truncate_body, _votes_mode, __a.votes);
 END
 $$;
 
@@ -353,8 +393,8 @@ $$;
 -- block) and the reblogs of every identity it follows, within the one-month window; one
 -- entry per post at its earliest block, newest first (then post id), the cursor paging
 -- strictly below its entry. The DID is the observer: identities it mutes contribute no
--- entry (hivemind drops a muted feed account the same way).
-CREATE OR REPLACE FUNCTION lite_social.lite_feed(_params JSONB)
+-- entry (hivemind drops a muted feed account the same way), and it has no observer_vote.
+CREATE OR REPLACE FUNCTION lite_social.lite_feed(_params JSONB, _votes_mode SMALLINT)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
@@ -366,7 +406,7 @@ DECLARE
   __muted  TEXT[];
   __refs   JSONB;
 BEGIN
-  SELECT * INTO __a FROM lite_social.lite_page_args(_params);
+  SELECT * INTO __a FROM lite_social.lite_page_args(_params, _votes_mode);
   __cutoff := hivemind_app.block_before_head('1 month');
   __muted := lite_social.muted_by(__did);
   WITH followed AS (
@@ -412,7 +452,7 @@ BEGIN
   JOIN hivemind_app.live_posts_view hp ON hp.id = pg.post_id
   JOIN hivemind_app.hive_accounts_view ha ON ha.id = hp.author_id
   JOIN hivemind_app.hive_permlink_data hpd ON hpd.id = hp.permlink_id;
-  RETURN lite_social.render_refs(__refs, __a.truncate_body);
+  RETURN lite_social.render_refs(__refs, __a.truncate_body, _votes_mode, __a.votes - 'observer');
 END
 $$;
 
@@ -442,7 +482,7 @@ $$;
 -- by their feed entry's earliest block, as hivemind orders them; a cursor naming a lite row
 -- is handed to hivemind as the hivemind entry right above it (hivemind pages only from an
 -- entry of its own feed).
-CREATE OR REPLACE FUNCTION lite_social.l1_feed(_params JSONB)
+CREATE OR REPLACE FUNCTION lite_social.l1_feed(_params JSONB, _votes_mode SMALLINT)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
@@ -455,6 +495,7 @@ DECLARE
   __include_own  BOOLEAN;
   __limit        INT;
   __truncate     INT;
+  __votes        JSONB;
   __post_id      INT;
   __cutoff       INT;
   __hm_block     INT;
@@ -463,8 +504,10 @@ DECLARE
   __raw          JSONB;
   __lite         JSONB;
 BEGIN
-  __p := hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params),
-    '{"sort": "string", "account": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "observer": "string", "truncate_body": "number", "include_own": "boolean", "community": "string"}'::JSON,
+  __p := hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params), (CASE WHEN _votes_mode = 0
+    THEN '{"sort": "string", "account": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "observer": "string", "truncate_body": "number", "include_own": "boolean", "community": "string"}'
+    ELSE '{"sort": "string", "account": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "observer": "string", "top_votes": "number", "truncate_body": "number", "include_own": "boolean", "community": "string"}'
+    END)::JSON,
     1, '{"start_permlink": "permlink must be string"}'::JSONB);
   __account_id := hivemind_postgrest_utilities.find_account_id(__p->>'account', True);
   __did := 'did:hive:' || (__p->>'account');
@@ -473,6 +516,7 @@ BEGIN
     hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'limit', False), least(20, __max), 1, __max, 'limit');
   __truncate := hivemind_postgrest_utilities.valid_number(
     hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'truncate_body', False), 0, 0, NULL, 'truncate_body');
+  __votes := lite_social.vote_args(__p, _votes_mode, __p->>'observer');
   __post_id := hivemind_postgrest_utilities.find_comment_id(
     COALESCE(__p->>'start_author', ''), COALESCE(__p->>'start_permlink', ''), True);
   __cutoff := hivemind_app.block_before_head('1 month');
@@ -511,7 +555,7 @@ BEGIN
     END IF;
   END IF;
 
-  __raw := hivemind_endpoints.bridge_api_get_account_posts(__p);
+  __raw := hivemind_endpoints.bridge_api_get_account_posts(__p, _votes_mode);
   SELECT jsonb_agg(jsonb_build_object('author', lr.author, 'permlink', lr.permlink, 'block', lr.block_num, 'id', lr.post_id)
                    ORDER BY lr.block_num DESC, lr.post_id DESC)
   INTO __lite
@@ -546,7 +590,7 @@ BEGIN
                                    r.post->>'author', r.post->>'permlink', False) AS id) k
     ), lt AS (
       SELECT l.post, (x.ref->>'block')::INT AS block_num, (x.ref->>'id')::INT AS id
-      FROM jsonb_array_elements(lite_social.render_refs(__lite, __truncate)) WITH ORDINALITY AS l(post, ord)
+      FROM jsonb_array_elements(lite_social.render_refs(__lite, __truncate, _votes_mode, __votes)) WITH ORDINALITY AS l(post, ord)
       JOIN jsonb_array_elements(__lite) WITH ORDINALITY AS x(ref, ord) ON x.ord = l.ord
     ), merged AS (
       SELECT hm.post, hm.block_num, hm.id FROM hm
@@ -565,7 +609,7 @@ $$;
 -- sc_trend; hot: sc_hot; payout: payout + pending_payout of posts not paid out), the cursor
 -- post's rank paging strictly below, muted_reasons_filter applied, grayed authors left out
 -- but for current attested posts (lite_posts puts those back in `created` the same way).
-CREATE OR REPLACE FUNCTION lite_social.my_ranked_posts(_params JSONB, _did TEXT)
+CREATE OR REPLACE FUNCTION lite_social.my_ranked_posts(_params JSONB, _did TEXT, _votes_mode SMALLINT)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
@@ -577,12 +621,15 @@ DECLARE
   __key      TEXT;
   __limit    INT;
   __truncate INT;
+  __votes    JSONB;
   __post_id  INT;
   __mask     INT;
   __refs     JSONB;
 BEGIN
-  __p := hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params),
-    '{"sort": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "tag": "string", "observer": "string", "muted_reasons_filter": "array", "truncate_body": "number"}'::JSON,
+  __p := hivemind_postgrest_utilities.validate_json_arguments(lite_posts.translate_params(_params), (CASE WHEN _votes_mode = 0
+    THEN '{"sort": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "tag": "string", "observer": "string", "muted_reasons_filter": "array", "truncate_body": "number"}'
+    ELSE '{"sort": "string", "start_author": "string", "start_permlink": "string", "limit": "number", "tag": "string", "observer": "string", "muted_reasons_filter": "array", "top_votes": "number", "truncate_body": "number"}'
+    END)::JSON,
     1, '{"start_permlink": "permlink must be string"}'::JSONB);
   __sort := __p->>'sort';
   __key := CASE __sort
@@ -600,6 +647,7 @@ BEGIN
     hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'limit', False), least(20, __max), 1, __max, 'limit');
   __truncate := hivemind_postgrest_utilities.valid_number(
     hivemind_postgrest_utilities.parse_integer_argument_from_json(__p, 'truncate_body', False), 0, 0, NULL, 'truncate_body');
+  __votes := lite_social.vote_args(__p, _votes_mode, NULL);
   __post_id := hivemind_postgrest_utilities.find_comment_id(
     COALESCE(__p->>'start_author', ''), COALESCE(__p->>'start_permlink', ''), True);
   IF jsonb_typeof(__p->'muted_reasons_filter') = 'array' THEN
@@ -635,7 +683,7 @@ BEGIN
     ) x $q$, __key, CASE WHEN __sort = 'payout' THEN 'NOT hp.is_paidout' ELSE 'TRUE' END)
   INTO __refs
   USING _did, __post_id, COALESCE(__mask, 0), __limit;
-  RETURN lite_social.render_refs(__refs, __truncate);
+  RETURN lite_social.render_refs(__refs, __truncate, _votes_mode, __votes);
 END
 $$;
 
@@ -643,7 +691,8 @@ $$;
 -- listings (a DID's blog and feed, an L1 account's feed, tag=my for a DID observer) are
 -- served here, the rest by lite_posts' own native path (which serves a DID observer as no
 -- observer); every result then goes through lite_social.visibility with the observer.
-CREATE OR REPLACE FUNCTION lite_social.serve_posts(_method TEXT, _params JSONB)
+-- _method is the non-_v2 name; _votes_mode is hivemind's: 0 for it, 1 for its _v2 form.
+CREATE OR REPLACE FUNCTION lite_social.serve_posts(_method TEXT, _params JSONB, _votes_mode SMALLINT)
 RETURNS JSONB
 LANGUAGE plpgsql
 STABLE
@@ -655,17 +704,17 @@ BEGIN
     __observer := _params->>'observer';
     IF _method = 'get_account_posts' AND _params->>'account' LIKE 'did:lite:%' THEN
       IF _params->>'sort' = 'blog' THEN
-        RETURN lite_social.visibility(lite_social.lite_blog(_params), __observer);
+        RETURN lite_social.visibility(lite_social.lite_blog(_params, _votes_mode), __observer);
       ELSIF _params->>'sort' = 'feed' THEN
-        RETURN lite_social.visibility(lite_social.lite_feed(_params), _params->>'account');
+        RETURN lite_social.visibility(lite_social.lite_feed(_params, _votes_mode), _params->>'account');
       END IF;
     ELSIF _method = 'get_account_posts' AND _params->>'sort' = 'feed' AND _params->>'account' NOT LIKE 'did:%' THEN
-      RETURN lite_social.visibility(lite_social.l1_feed(_params), __observer);
+      RETURN lite_social.visibility(lite_social.l1_feed(_params, _votes_mode), __observer);
     ELSIF _method = 'get_ranked_posts' AND _params->>'tag' = 'my' AND __observer LIKE 'did:lite:%' THEN
-      RETURN lite_social.visibility(lite_social.my_ranked_posts(_params, __observer), __observer);
+      RETURN lite_social.visibility(lite_social.my_ranked_posts(_params, __observer, _votes_mode), __observer);
     END IF;
   END IF;
-  RETURN lite_social.visibility(lite_posts.serve_bridge(_method, _params, True), __observer);
+  RETURN lite_social.visibility(lite_posts.serve_bridge(_method, _params, True, _votes_mode), __observer);
 END
 $$;
 
@@ -1176,7 +1225,8 @@ LANGUAGE sql
 STABLE
 AS $$
   SELECT jsonb_build_object(
-    'methods', jsonb_build_array('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts', 'get_profile',
+    'methods', jsonb_build_array('get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts',
+                                 'get_discussion_v2', 'get_post_v2', 'get_ranked_posts_v2', 'get_account_posts_v2', 'get_profile',
                                  'get_followers', 'get_following', 'get_follow_count', 'list_subscribers',
                                  'list_all_subscriptions', 'get_community', 'list_community_roles',
                                  'account_notifications', 'unread_notifications', 'lookup_accounts'),
@@ -1197,7 +1247,9 @@ BEGIN
   END IF;
   CASE _method
     WHEN 'get_discussion', 'get_post', 'get_ranked_posts', 'get_account_posts' THEN
-      RETURN lite_social.serve_posts(_method, _params);
+      RETURN lite_social.serve_posts(_method, _params, 0::SMALLINT);
+    WHEN 'get_discussion_v2', 'get_post_v2', 'get_ranked_posts_v2', 'get_account_posts_v2' THEN
+      RETURN lite_social.serve_posts(left(_method, -3), _params, 1::SMALLINT);
     WHEN 'get_profile' THEN
       RETURN lite_social.get_profile(_params);
     WHEN 'get_followers' THEN
@@ -1256,14 +1308,15 @@ BEGIN
       lite_social.muted_by(TEXT),
       lite_social.mark_hidden(JSONB),
       lite_social.visibility(JSONB, TEXT),
-      lite_social.render_refs(JSONB, INT),
-      lite_social.lite_page_args(JSONB),
-      lite_social.lite_blog(JSONB),
-      lite_social.lite_feed(JSONB),
+      lite_social.vote_args(JSONB, SMALLINT, TEXT),
+      lite_social.render_refs(JSONB, INT, SMALLINT, JSONB),
+      lite_social.lite_page_args(JSONB, SMALLINT),
+      lite_social.lite_blog(JSONB, SMALLINT),
+      lite_social.lite_feed(JSONB, SMALLINT),
       lite_social.followed_lite_roots(TEXT, INT),
-      lite_social.l1_feed(JSONB),
-      lite_social.my_ranked_posts(JSONB, TEXT),
-      lite_social.serve_posts(TEXT, JSONB),
+      lite_social.l1_feed(JSONB, SMALLINT),
+      lite_social.my_ranked_posts(JSONB, TEXT, SMALLINT),
+      lite_social.serve_posts(TEXT, JSONB, SMALLINT),
       lite_social.hivemind_edges(INT, TEXT, BOOLEAN, TEXT, INT),
       lite_social.follow_list(JSONB, BOOLEAN),
       lite_social.follow_count(JSONB),
