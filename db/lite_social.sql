@@ -1046,9 +1046,14 @@ BEGIN
         'hivemind (tests only).',
         __hivemind_context;
     END IF;
-    -- l2.register_app takes contexts and resolves each to the application holding it
-    -- (l2_framework db/app_driver.sql), so pass hivemind's context, not its registry name
-    __deps := __deps || __hivemind_context::hive.context_name;
+    -- l2_framework's 5-argument l2.register_app (with _app_id) takes contexts and resolves
+    -- each to the application holding it (db/app_driver.sql); the older 4-argument one
+    -- takes application names. Pass what the installed l2_framework expects.
+    IF to_regprocedure('l2.register_app(hive.context_name, hive.context_name[], text, text, text)') IS NOT NULL THEN
+      __deps := __deps || __hivemind_context::hive.context_name;
+    ELSE
+      __deps := __deps || __hivemind::hive.context_name;
+    END IF;
   END IF;
   PERFORM l2.register_app('lite_social'::hive.context_name, __deps, 'lite_social.process_blocks');
 END
