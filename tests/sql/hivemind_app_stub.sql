@@ -1,6 +1,6 @@
 -- A stand-in for hivemind in a database that has none (the harness and the AIDEV install
 -- step). lite_social depends on hivemind at INDEX time: its loop is gated on the registry
--- entry `hivemind_app`, its ops read hivemind_app.hive_accounts / hive_communities /
+-- entry holding context `hivemind_app`, its ops read hivemind_app.hive_accounts / hive_communities /
 -- hive_roles (identities, communities, moderation) and hive_posts / hive_permlink_data
 -- (reblogs of L1 root posts). This creates those tables in hivemind's shape
 -- (hive/hivemind db/sql_scripts/schema/create_tables.sql, the columns the app reads), a
@@ -31,6 +31,10 @@
 -- bridge_api_account_notifications / bridge_api_unread_notifications, which here answer
 -- from canned rows in hivemind_endpoints.stub_notifications (hivemind's output shape,
 -- hivemind's id paging) and hive_accounts.lastread_at.
+--
+-- The registry entry is named as current hivemind names it, `hivemind` (hivemind#445);
+-- `SET hivemind_stub.app_name = 'hivemind_app'` before applying registers it under the
+-- name older hivemind used. lite_social finds it by its context either way.
 --
 -- Idempotent. Apply with psql before scripts/install_app.sh.
 CREATE SCHEMA IF NOT EXISTS hivemind_app;
@@ -198,8 +202,9 @@ BEGIN
     PERFORM hive.app_create_context(_name => 'hivemind_app', _schema => 'hivemind_app',
                                     _is_forking => FALSE, _is_attached => FALSE);
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM hafd.applications WHERE name = 'hivemind_app') THEN
-    PERFORM hive.app_register('hivemind_app', ARRAY['hivemind_app']::hive.contexts_group,
+  IF NOT EXISTS (SELECT 1 FROM hafd.applications WHERE contexts @> ARRAY['hivemind_app']) THEN
+    PERFORM hive.app_register(COALESCE(NULLIF(current_setting('hivemind_stub.app_name', true), ''), 'hivemind'),
+                              ARRAY['hivemind_app']::hive.contexts_group,
                               NULL, 'hivemind_app.completed_block_num');
   END IF;
 END
