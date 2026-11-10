@@ -42,19 +42,44 @@ step_install() {
     /l2_framework/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     /lite_account/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     /lite_posts/scripts/install_app.sh "--postgres-url=$db_url" || return 1
-    # Without hivemind registered the install must refuse, naming the missing application.
-    scripts/install_app.sh "--postgres-url=$db_url" > "$out/install-no-hivemind.log" 2>&1 && {
+    # Without hivemind registered (and no time given to register) the install must refuse,
+    # naming the missing context.
+    scripts/install_app.sh "--postgres-url=$db_url" --hivemind-wait=0 > "$out/install-no-hivemind.log" 2>&1 && {
         cat "$out/install-no-hivemind.log"; echo "install without hivemind did not fail"; return 1; }
-    grep -q 'application hivemind_app is not registered' "$out/install-no-hivemind.log" || {
+    grep -q 'no application holding context hivemind_app is registered' "$out/install-no-hivemind.log" || {
         cat "$out/install-no-hivemind.log"; echo "install without hivemind failed for another reason"; return 1; }
-    # The schema and context may exist from the refused run; the stub, then the real install.
+    # hivemind registering after the install started (early app start during a replay): the
+    # install waits for it. The stub registers as current hivemind does, `hivemind`, so the
+    # entry is found by its context `hivemind_app`, not by name.
+    # The schema and context may exist from the refused run.
+    scripts/install_app.sh "--postgres-url=$db_url" --hivemind-wait=300 > "$out/install-late-hivemind.log" 2>&1 &
+    local install_pid=$!
+    for _ in $(seq 60); do
+        grep -q 'Waiting up to' "$out/install-late-hivemind.log" && break
+        sleep 1
+    done
+    grep -q 'Waiting up to' "$out/install-late-hivemind.log" || {
+        wait "$install_pid"; cat "$out/install-late-hivemind.log"; echo "install did not wait for hivemind"; return 1; }
     psql "$db_url" -v ON_ERROR_STOP=on -q -f tests/sql/hivemind_app_stub.sql || return 1
-    scripts/install_app.sh "--postgres-url=$db_url" || return 1
+    wait "$install_pid" || {
+        cat "$out/install-late-hivemind.log"; echo "install with a late hivemind registration failed"; return 1; }
+    grep -q 'hivemind registered after' "$out/install-late-hivemind.log" || {
+        cat "$out/install-late-hivemind.log"; echo "install did not report hivemind's registration"; return 1; }
     psql "$db_url" -v ON_ERROR_STOP=on -tAc \
         "SELECT depends_on FROM hafd.application_dependencies WHERE application = 'lite_social' ORDER BY 1" \
         > "$out/install-deps.txt" || return 1
-    [ "$(paste -sd, "$out/install-deps.txt")" = "hivemind_app,l2,lite_account,lite_posts" ] || {
+    [ "$(paste -sd, "$out/install-deps.txt")" = "hivemind,l2,lite_account,lite_posts" ] || {
         cat "$out/install-deps.txt"; echo "unexpected registry dependencies"; return 1; }
+    # hivemind before hivemind#445 registered as `hivemind_app`: re-register the stub so and
+    # reinstall; the dependency follows the entry's name.
+    psql "$db_url" -v ON_ERROR_STOP=on -q -c "SELECT hive.app_unregister('hivemind')" \
+        -c "SET hivemind_stub.app_name = 'hivemind_app'" -f tests/sql/hivemind_app_stub.sql || return 1
+    scripts/install_app.sh "--postgres-url=$db_url" --hivemind-wait=0 > "$out/install-old-hivemind.log" 2>&1 || {
+        cat "$out/install-old-hivemind.log"; echo "install with hivemind registered as hivemind_app failed"; return 1; }
+    [ "$(psql "$db_url" -v ON_ERROR_STOP=on -tAc \
+        "SELECT string_agg(depends_on, ',' ORDER BY depends_on) FROM hafd.application_dependencies
+         WHERE application = 'lite_social'")" = "hivemind_app,l2,lite_account,lite_posts" ] || {
+        echo "unexpected registry dependencies with hivemind registered as hivemind_app"; return 1; }
     # The install registers lite_social with lite_posts' serving seam.
     [ "$(psql "$db_url" -v ON_ERROR_STOP=on -tAc \
         "SELECT lite_posts.intercept('lite', 'get_info', '{}')->'apps'->>'social'")" = "lite_social" ] || {

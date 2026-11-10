@@ -133,8 +133,9 @@ both sources.
 - The **l2_framework** app installed (schema/context `l2`).
 - The **lite_account** app installed (`lite_account`).
 - The **lite_posts** app installed (`lite_posts`).
-- **hivemind** installed in the same database (`hivemind_app`), registered in HAF's
-  application registry (hivemind registers itself when its sync starts).
+- **hivemind** installed in the same database (context `hivemind_app`), registered in HAF's
+  application registry (hivemind registers itself when its sync starts, as `hivemind`;
+  releases before hivemind#445 as `hivemind_app`: lite_social finds the entry by its context).
 
 The loop is gated on all four through the registry (`l2.register_app` →
 `hive.app_add_dependency`), so when it processes block N the framework's authority state,
@@ -149,14 +150,19 @@ and roles for N are committed. hivemind reports its committed block through
 # also: --app-id=NAME (custom_json id, e.g. lite_social_test for a test namespace),
 #       --start-block=NUMBER|head (first block to scan; only for a fresh deployment or a new
 #       namespace -- earlier blocks are never processed) and
-#       --hivemind-app=NAME (hivemind's registry name, default hivemind_app; EMPTY drops the
-#       dependency: for a database without hivemind, tests only) and
+#       --hivemind-app=NAME (hivemind's context, default hivemind_app; EMPTY drops the
+#       dependency: for a database without hivemind, tests only),
+#       --hivemind-wait=SECONDS (how long to wait for hivemind's registry entry, default 3600;
+#       0 refuses at once) and
 #       --hivemind-role=NAME (grant hivemind's PostgREST role what the lite.* social methods
 #       reach in lite_social; a role that does not exist is skipped with a warning)
 ```
 
-Install **after** hivemind: without `hivemind_app` in `hafd.applications` the install
-refuses and says so. Then run the loop (the usual HAF app pattern):
+Install **after** hivemind, or alongside it: hivemind adds its registry entry only when its
+sync starts (on a node that starts apps early, during the replay), so the install waits up to
+`--hivemind-wait` seconds for an entry in `hafd.applications` holding context `hivemind_app`,
+and refuses, saying so, if none appears. The dependency is declared on whatever name that
+entry has. Then run the loop (the usual HAF app pattern):
 
 ```sql
 CALL lite_social.main('lite_social');

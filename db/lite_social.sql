@@ -195,7 +195,8 @@ BEGIN
 
   -- Install-time configuration, not chain state (deliberately NOT registered with HAF):
   --   custom_json_id  the custom_json id this installation listens on (= in-body `app`)
-  --   hivemind_app    hivemind's application-registry name the loop is gated on ('' = none)
+  --   hivemind_app    hivemind's HAF context; the loop is gated on the registry entry holding
+  --                   it, whatever that entry is named ('' = none)
   --   version         the installed lite_social version (refreshed on every install below)
   CREATE TABLE IF NOT EXISTS app_config (
     key   TEXT NOT NULL,
@@ -1030,15 +1031,20 @@ $$;
 -- ---------------------------------------------------------------------------
 DO $$
 DECLARE
-  __hivemind TEXT := (SELECT value FROM app_config WHERE key = 'hivemind_app');
+  __hivemind_context TEXT := (SELECT value FROM app_config WHERE key = 'hivemind_app');
+  __hivemind TEXT;
   __deps hive.context_name[] := ARRAY['l2', 'lite_account', 'lite_posts']::hive.context_name[];
 BEGIN
-  IF __hivemind <> '' THEN
-    IF NOT EXISTS (SELECT 1 FROM hafd.applications WHERE name = __hivemind) THEN
-      RAISE EXCEPTION 'lite_social: application % is not registered in the HAF application registry. '
-        'Install hivemind (it registers itself when its sync starts) before lite_social, '
-        'or install with --hivemind-app= (empty) on a database that has no hivemind (tests only).',
-        __hivemind;
+  IF __hivemind_context <> '' THEN
+    -- by context, not by name: hivemind registers as `hivemind` (hivemind#445), older
+    -- releases as `hivemind_app`; its context is `hivemind_app` in both
+    SELECT name INTO __hivemind FROM hafd.applications WHERE contexts @> ARRAY[__hivemind_context];
+    IF __hivemind IS NULL THEN
+      RAISE EXCEPTION 'lite_social: no application holding context % is registered in the HAF application registry. '
+        'Install hivemind (it registers itself when its sync starts) before lite_social, or give it time '
+        '(--hivemind-wait=SECONDS), or install with --hivemind-app= (empty) on a database that has no '
+        'hivemind (tests only).',
+        __hivemind_context;
     END IF;
     __deps := __deps || __hivemind::hive.context_name;
   END IF;
