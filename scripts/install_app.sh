@@ -1,7 +1,7 @@
 #! /bin/bash
 # Install the lite_social HAF app into a database that already has a running HAF instance
 # and the three apps it consumes: the l2_framework (schema/context `l2`), lite_account
-# (`lite_account`) and lite_posts (`lite_posts`) -- plus hivemind (`hivemind_app`), whose
+# (`lite_account`) and lite_posts (`lite_posts`) -- plus hivemind (context `hivemind_app`), whose
 # account, community and role tables the app reads at INDEX time (community moderation ops
 # are validated against the signer's hivemind role when they are applied).
 #
@@ -11,11 +11,15 @@
 # lite_social_test) and the release never has to filter test data out.
 #
 # Dependency gating: the app is registered with the HAF application registry depending on
-# l2, lite_account, lite_posts and hivemind_app, so its loop never runs ahead of any of
-# them. hivemind registers itself (hivemind_app.completed_block_num) when its sync starts,
-# so install lite_social AFTER hivemind is installed. --hivemind-app names that registry
-# entry; an EMPTY value drops the hivemind dependency altogether, which is only for a
-# database without hivemind (the harness uses a stub instead -- see tests/sql/).
+# l2, lite_account, lite_posts and hivemind, so its loop never runs ahead of any of them.
+# hivemind's registry entry is found by its context (--hivemind-app, default hivemind_app),
+# not by its name: hivemind registers as `hivemind`, releases before hivemind#445 as
+# `hivemind_app`. hivemind registers itself (hivemind_app.completed_block_num) only when
+# its sync starts, which on a node that starts apps early (during the replay) may be after
+# this install starts, so the install waits up to --hivemind-wait seconds for the entry
+# before it gives up. An EMPTY --hivemind-app drops the hivemind dependency altogether,
+# which is only for a database without hivemind (the harness uses a stub instead -- see
+# tests/sql/).
 #
 # Serving: db/lite_wrapper.sql is applied after the app and registers lite_social with
 # lite_posts' serving seam (lite_posts.register_intercept_extension; idempotent, so a
@@ -38,9 +42,11 @@ print_help () {
     echo "                            use e.g. lite_social_test to keep test traffic out of the release namespace"
     echo "  --start-block=NUMBER|head first block to scan (default: 1 = genesis). Blocks before it are"
     echo "                            never processed: only for a fresh deployment / new custom_json namespace"
-    echo "  --hivemind-app=NAME       hivemind's HAF application-registry name the loop is gated on"
-    echo "                            (default: hivemind_app); EMPTY removes the hivemind dependency"
-    echo "                            (a database without hivemind -- tests only)"
+    echo "  --hivemind-app=NAME       hivemind's HAF context; the loop is gated on the registry entry"
+    echo "                            holding it, whatever its name (default: hivemind_app); EMPTY removes"
+    echo "                            the hivemind dependency (a database without hivemind -- tests only)"
+    echo "  --hivemind-wait=SECONDS   how long to wait for hivemind's registry entry, which hivemind adds"
+    echo "                            when its sync starts (default: 3600; 0 = fail at once)"
     echo "  --hivemind-role=NAME      Grant this DB role (hivemind's PostgREST role) what the lite.* social"
     echo "                            methods reach in lite_social"
     echo "  --help"
@@ -54,6 +60,8 @@ IS_FORKING=${IS_FORKING:-"true"}
 APP_ID=${APP_ID:-""}
 START_BLOCK=${START_BLOCK:-""}
 HIVEMIND_APP=${HIVEMIND_APP-"hivemind_app"}
+HIVEMIND_WAIT=${HIVEMIND_WAIT:-3600}
+HIVEMIND_POLL_SECONDS=10
 HIVEMIND_ROLE=${HIVEMIND_ROLE:-""}
 # reported by lite.get_info (extensions[].version); the image sets it from the
 # build's commit. A full sha is cut to the 8 chars of the image tag.
@@ -73,6 +81,7 @@ while [ $# -gt 0 ]; do
     --app-id=*)         APP_ID="${1#*=}" ;;
     --start-block=*)    START_BLOCK="${1#*=}" ;;
     --hivemind-app=*)   HIVEMIND_APP="${1#*=}" ;;
+    --hivemind-wait=*)  HIVEMIND_WAIT="${1#*=}" ;;
     --hivemind-role=*)  HIVEMIND_ROLE="${1#*=}" ;;
     --help)             print_help; exit 0 ;;
     *) echo "ERROR: '$1' is not a valid option"; print_help; exit 1 ;;
@@ -80,9 +89,31 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if ! [[ "$HIVEMIND_WAIT" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: --hivemind-wait must be a number of seconds, got '$HIVEMIND_WAIT'"; exit 1
+fi
+
 POSTGRES_ACCESS=${POSTGRES_URL:-"postgresql://$POSTGRES_USER@$POSTGRES_HOST:$POSTGRES_PORT/haf_block_log?application_name=${POSTGRES_APP_NAME}"}
 
-echo "Installing lite_social into schema/context '${SCHEMA}' (custom_json id '${APP_ID:-$SCHEMA}', hivemind app '${HIVEMIND_APP:-<none>}')..."
+hivemind_registered () {
+  [ -n "$(psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on -v ctx="$HIVEMIND_APP" -tA <<< \
+    "SELECT 1 FROM hafd.applications WHERE contexts @> ARRAY[:'ctx']")" ]
+}
+
+# Only waits: when the entry is still missing, db/lite_social.sql refuses the install.
+if [ -n "$HIVEMIND_APP" ] && ! hivemind_registered; then
+  echo "Waiting up to ${HIVEMIND_WAIT}s for hivemind (context '${HIVEMIND_APP}') to register in the HAF application registry..."
+  deadline=$((SECONDS + HIVEMIND_WAIT))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    sleep "$HIVEMIND_POLL_SECONDS"
+    if hivemind_registered; then
+      echo "hivemind registered after $((SECONDS + HIVEMIND_WAIT - deadline))s."
+      break
+    fi
+  done
+fi
+
+echo "Installing lite_social into schema/context '${SCHEMA}' (custom_json id '${APP_ID:-$SCHEMA}', hivemind context '${HIVEMIND_APP:-<none>}')..."
 
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "CREATE SCHEMA IF NOT EXISTS ${SCHEMA};"

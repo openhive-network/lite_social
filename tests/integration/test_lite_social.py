@@ -2,8 +2,8 @@
 
 Runs against a testnet HAF with the four apps installed in dependency order
 (l2_framework `l2`, lite_account, lite_posts, lite_social) and a stand-in for hivemind
-(tests/sql/hivemind_app_stub.sql: the registry entry `hivemind_app` and the account /
-community / role / post tables the app reads; there is no synced hivemind in CI). The test
+(tests/sql/hivemind_app_stub.sql: the registry entry holding context `hivemind_app` and the
+account / community / role / post tables the app reads; there is no synced hivemind in CI). The test
 fills the stand-in: the L1 accounts it creates on the testnet (with ids), community
 hive-100001 (mod1 a mod, member1 a member, admin1 an admin) and three L1 posts by
 initminer (a root post, a reply, a deleted root post). Through lite_posts, alice attests
@@ -536,7 +536,12 @@ def test_lite_social(haf_node, record_property) -> None:
 
     deps = [d for (d,) in session.execute(text(
         "SELECT depends_on FROM hafd.application_dependencies WHERE application = 'lite_social' ORDER BY 1")).fetchall()]
-    assert deps == ["hivemind_app", "l2", "lite_account", "lite_posts"]
+    # whatever hivemind's entry is named (the stub's default `hivemind`; .aidev/db-checks.sh
+    # leaves the database it shares with this test with the older `hivemind_app`)
+    hivemind = session.execute(text(
+        "SELECT name FROM hafd.applications WHERE contexts @> ARRAY['hivemind_app']")).scalar_one()
+    assert hivemind in ("hivemind", "hivemind_app")
+    assert deps == sorted([hivemind, "l2", "lite_account", "lite_posts"])
     assert session.execute(text(
         "SELECT array_agg((s).name || ':' || (s).min_head_block_distance || ':' || (s).blocks_limit_in_group)"
         " FROM hafd.contexts c CROSS JOIN LATERAL unnest(c.stages) s WHERE c.name = :c"),
