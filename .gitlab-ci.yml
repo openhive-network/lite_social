@@ -19,9 +19,10 @@ variables:
   # 7 days; this is the same manifest the former testnet:6f476cfd named).
   HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:v-l2-6f476cfd"
   HAF_COMMIT: "develop"
-  # lite_social is a CONSUMER of the l2_framework, lite_account AND lite_posts: all three
-  # are installed first (schemas `l2`, `lite_account`, `lite_posts`). Clone them for the
-  # e2e test; point these at the repos + refs that contain their db/ install scripts.
+  # lite_social is a CONSUMER of the l2_framework, lite_account AND lite_posts, and lite_posts
+  # of reputation_tracker: all four are installed first (schemas `l2`, `lite_account`,
+  # `reptracker_app`, `lite_posts`). Clone them for the e2e test; point these at the repos +
+  # refs that contain their install scripts (reputation_tracker develop, as lite_posts' CI).
   # hivemind is stood in for by tests/sql/hivemind_app_stub.sql.
   L2_FRAMEWORK_PROJECT: "hive/l2_framework"
   L2_FRAMEWORK_COMMIT: "master"
@@ -29,6 +30,8 @@ variables:
   LITE_ACCOUNT_COMMIT: "master"
   LITE_POSTS_PROJECT: "hive/lite_posts"
   LITE_POSTS_COMMIT: "master"
+  REPUTATION_TRACKER_PROJECT: "hive/reputation_tracker"
+  REPUTATION_TRACKER_COMMIT: "develop"
 
 # Branch pipelines (what Workflows/Branch-Pipelines.gitlab-ci.yml gives), minus
 # AIDEV's branches: ai/* and session/* are verified by AIDEV's own slots
@@ -101,13 +104,14 @@ lint_sql_scripts:
     - sql-lint.yaml
 
 # lite_social testnet integration test (scripts/run_e2e_test.sh) under the test-tools
-# harness against a testnet HAF: install the framework + lite_account + lite_posts + the
-# hivemind stand-in + lite_social, register a lite account, send it L2 social ops, drive
-# all four loops, and assert the tables, receipts and the hivemind dependency gate.
+# harness against a testnet HAF: install the framework + lite_account + reputation_tracker +
+# lite_posts + the hivemind stand-in + lite_social, register a lite account, send it L2
+# social ops, drive all five loops, and assert the tables, receipts and the hivemind dependency gate.
 #
 # Skipped unless HAF_TESTNET_IMAGE is set (needs a testnet HAF image carrying the l2
 # crypto C functions). HAF_COMMIT selects the HAF checkout cloned for the harness;
-# L2_FRAMEWORK_*, LITE_ACCOUNT_* and LITE_POSTS_* select the dependency apps installed first.
+# L2_FRAMEWORK_*, LITE_ACCOUNT_*, REPUTATION_TRACKER_* and LITE_POSTS_* select the dependency
+# apps installed first.
 test_e2e:
   extends: .docker_image_builder_job_template
   stage: test
@@ -122,9 +126,10 @@ test_e2e:
     docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" $CI_REGISTRY
   script:
   # Clone HAF (only for the test-tools harness -- hived comes from HAF_TESTNET_IMAGE), the
-  # l2_framework, lite_account and lite_posts (all installed first). All clones use this
-  # job's token, so hive/haf, hive/l2_framework, hive/lite_account and hive/lite_posts must
-  # each allow this project's CI job token (their CI job-token allowlists).
+  # l2_framework, lite_account, reputation_tracker and lite_posts (all installed first). All
+  # clones use this job's token, so hive/haf, hive/l2_framework, hive/lite_account,
+  # hive/reputation_tracker and hive/lite_posts must each allow this project's CI job token
+  # (their CI job-token allowlists).
   - git clone --depth 1 --branch "$HAF_COMMIT"
       "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/hive/haf.git" haf_src
   - git clone --depth 1 --branch "$L2_FRAMEWORK_COMMIT"
@@ -133,10 +138,13 @@ test_e2e:
       "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${LITE_ACCOUNT_PROJECT}.git" lite_account_src
   - git clone --depth 1 --branch "$LITE_POSTS_COMMIT"
       "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${LITE_POSTS_PROJECT}.git" lite_posts_src
+  - git clone --depth 1 --branch "$REPUTATION_TRACKER_COMMIT"
+      "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${REPUTATION_TRACKER_PROJECT}.git" reputation_tracker_src
   - HAF_SRC_DIR="$CI_PROJECT_DIR/haf_src"
       L2_FRAMEWORK_DIR="$CI_PROJECT_DIR/l2_framework_src"
       LITE_ACCOUNT_DIR="$CI_PROJECT_DIR/lite_account_src"
       LITE_POSTS_DIR="$CI_PROJECT_DIR/lite_posts_src"
+      REPUTATION_TRACKER_DIR="$CI_PROJECT_DIR/reputation_tracker_src"
       "$CI_PROJECT_DIR/scripts/run_e2e_test.sh"
   artifacts:
     when: always
