@@ -2,9 +2,10 @@
 # Run the lite_social integration test (tests/integration/test_lite_social.py) under the
 # HAF test-tools harness, inside a testnet HAF container.
 #
-# lite_social is a consumer of the l2_framework, lite_account AND lite_posts, so this
-# needs FOUR checkouts (this repo + those three) and a testnet HAF image that contains the
-# l2_framework crypto C functions (hive.l2_transaction_digest / l2_pubkey_to_bytea).
+# lite_social is a consumer of the l2_framework, lite_account AND lite_posts, and lite_posts
+# of reputation_tracker, so this needs FIVE checkouts (this repo + those four) and a testnet
+# HAF image that contains the l2_framework crypto C functions (hive.l2_transaction_digest /
+# l2_pubkey_to_bytea).
 # hivemind is stood in for by tests/sql/hivemind_app_stub.sql (applied by the test).
 #
 # Env:
@@ -13,6 +14,7 @@
 #   L2_FRAMEWORK_DIR   (required) path to an l2_framework checkout
 #   LITE_ACCOUNT_DIR   (required) path to a lite_account checkout
 #   LITE_POSTS_DIR     (required) path to a lite_posts checkout
+#   REPUTATION_TRACKER_DIR (required) path to a reputation_tracker checkout (installed before lite_posts)
 #   LITE_SOCIAL_DIR    (default: repo root of this script)
 #   KEEP_CONTAINER     (optional) if set, don't remove the container on exit
 #   LITE_ACCOUNT_APP_ID (optional) custom_json id override: run the test in a separate on-chain namespace
@@ -27,6 +29,7 @@ LITE_SOCIAL_DIR="${LITE_SOCIAL_DIR:-$(cd "${SCRIPTPATH}/.." && pwd)}"
 : "${L2_FRAMEWORK_DIR:?set L2_FRAMEWORK_DIR to an l2_framework checkout}"
 : "${LITE_ACCOUNT_DIR:?set LITE_ACCOUNT_DIR to a lite_account checkout}"
 : "${LITE_POSTS_DIR:?set LITE_POSTS_DIR to a lite_posts checkout}"
+: "${REPUTATION_TRACKER_DIR:?set REPUTATION_TRACKER_DIR to a reputation_tracker checkout}"
 
 CONTAINER="${CONTAINER_NAME:-lite-social-e2e-$$}"
 # What the image carries: the checkout is mounted read-only under another owner, so git in
@@ -46,11 +49,13 @@ docker run -d --name "$CONTAINER" \
   -e L2_FRAMEWORK_DIR=/l2_framework \
   -e LITE_ACCOUNT_DIR=/lite_account \
   -e LITE_POSTS_DIR=/lite_posts \
+  -e REPUTATION_TRACKER_DIR=/reputation_tracker \
   -e LITE_SOCIAL_DIR=/lite_social \
   -v "${HAF_SRC_DIR}:/haf_src:rw" \
   -v "${L2_FRAMEWORK_DIR}:/l2_framework:ro" \
   -v "${LITE_ACCOUNT_DIR}:/lite_account:ro" \
   -v "${LITE_POSTS_DIR}:/lite_posts:ro" \
+  -v "${REPUTATION_TRACKER_DIR}:/reputation_tracker:ro" \
   -v "${LITE_SOCIAL_DIR}:/lite_social:ro" \
   "$HAF_TESTNET_IMAGE" --skip-hived >/dev/null
 
@@ -103,6 +108,7 @@ docker exec "$CONTAINER" bash -lc '
   export L2_FRAMEWORK_DIR=/l2_framework
   export LITE_ACCOUNT_DIR=/lite_account
   export LITE_POSTS_DIR=/lite_posts
+  export REPUTATION_TRACKER_DIR=/reputation_tracker
   export LITE_SOCIAL_DIR=/lite_social
   APPS=/haf_src/tests/integration/system/applications
   cd /haf_src/tests/integration/haf-local-tools

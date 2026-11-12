@@ -26,7 +26,7 @@ the exit code is the verdict.
 | Step | What |
 |---|---|
 | `static` | `shellcheck` on every `*.sh` (CI's `lint_bash_scripts`, but failing on findings); `sqlfluff lint` over `db/` and `tests/`, report-only as CI's `lint_sql_scripts` is (a skipped case names the count, `sql-lint.json` has the findings) |
-| `install` | the l2_framework, lite_account and lite_posts baked into the image (`/l2_framework`, `/lite_account`, `/lite_posts`: their `scripts/install_app.sh`), then `scripts/install_app.sh` **without hivemind, which must refuse** naming the missing `hivemind_app` registry entry; then `tests/sql/hivemind_app_stub.sql` (the hivemind stand-in) and the install again, which must register the app depending on `hivemind_app, l2, lite_account, lite_posts`; then once more: a reinstall (what a haf_api_node `up` does) must find the context and skip |
+| `install` | the l2_framework, lite_account, reputation_tracker (lite_posts' dependency, context `reptracker_app`) and lite_posts baked into the image (`/l2_framework`, `/lite_account`, `/reputation_tracker`, `/lite_posts`: their `scripts/install_app.sh`, reputation_tracker's from a staged copy carrying the version file its installer reads), then `scripts/install_app.sh` **without hivemind, which must refuse** naming the missing `hivemind_app` registry entry; then `tests/sql/hivemind_app_stub.sql` (the hivemind stand-in) and the install again, which must register the app depending on `hivemind_app, l2, lite_account, lite_posts`; then once more: a reinstall (what a haf_api_node `up` does) must find the context and skip |
 | `e2e` | `tests/integration/test_lite_social.py` under HAF's test-tools harness, as `scripts/run_e2e_test.sh` runs it in CI (it spins its own hived testnet and database, installs the dependencies, the stand-in and the app) → `e2e.xml` |
 
 | Slot | Steps | Time |
@@ -48,9 +48,10 @@ Every suite runs in the digest-pinned
 the HAF **testnet** image (its PostgreSQL, hive_fork_manager with the L2 primitives,
 hived) with the entrypoint cleared, plus git, shellcheck, sqlfluff, rfc8785, psycopg,
 poetry, the HAF test-tools harness (a HAF checkout at the image's commit under
-`/haf_src`, its `tests/integration/haf-local-tools` env installed) and the three apps
-this one installs on (`/l2_framework`, `/lite_account`, `/lite_posts`: their master at the
-Dockerfile's `*_COMMIT` args) — everything `scripts/run_e2e_test.sh` installs into a CI
+`/haf_src`, its `tests/integration/haf-local-tools` env installed) and the apps this one
+installs on (`/l2_framework`, `/lite_account`, `/lite_posts`: their master at the
+Dockerfile's `*_COMMIT` args), with lite_posts' own dependency `/reputation_tracker`
+(its develop) — everything `scripts/run_e2e_test.sh` installs into a CI
 container at run time, baked in because the suites run without network. hivemind is not
 in the image; `tests/sql/hivemind_app_stub.sql` stands in for it. It is hive/haf's own
 runtime pattern: `run-checks.sh` starts PostgreSQL through
@@ -71,7 +72,8 @@ docker run --rm --network none --user 1000:1000 -v "$PWD:/work" -w /work \
 `runtime/Dockerfile` is the image's only input (`environment.inputs`): its `FROM` pins the
 HAF testnet image by digest, `HAF_COMMIT` the matching HAF source for the harness (move
 the two together), and `L2_FRAMEWORK_COMMIT` / `LITE_ACCOUNT_COMMIT` / `LITE_POSTS_COMMIT`
-the apps the suites install on (follow their master, as CI's `*_COMMIT` variables do). A
+/ `REPUTATION_TRACKER_COMMIT` the apps the suites install on (follow their master —
+reputation_tracker's develop — as CI's `*_COMMIT` variables do). A
 Dockerfile change needs a rebuild and the new digest in `project.yaml`'s
 `environment.image` in the same commit (AIDEV refuses a commit that moves one without the
 other):

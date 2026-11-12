@@ -9,9 +9,9 @@
 #
 # One case per step is appended to $L2_CHECK_OUT/cases.tsv (see run-checks.sh); the
 # e2e step also writes its pytest junit there. The harness (HAF's
-# tests/integration/haf-local-tools) is baked into the image at /haf_src and the three
-# apps this one installs on at /l2_framework, /lite_account and /lite_posts by
-# .aidev/runtime/Dockerfile. There is no hivemind in the image: tests/sql/hivemind_app_stub.sql
+# tests/integration/haf-local-tools) is baked into the image at /haf_src and the apps
+# this one installs on at /l2_framework, /lite_account, /reputation_tracker (lite_posts'
+# dependency) and /lite_posts by .aidev/runtime/Dockerfile. There is no hivemind in the image: tests/sql/hivemind_app_stub.sql
 # stands in for it (registry entry + the tables the app reads).
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -36,11 +36,25 @@ run() {  # name command...
     fi
 }
 
+# reputation_tracker's installer reads a version file generate_version_sql.sh writes from git,
+# which the image's checkout has not: install from a staged copy carrying one.
+install_reptracker() {
+    local stage
+    stage="$(mktemp -d)" || return 1
+    cp -R /reputation_tracker/. "$stage/" || return 1
+    [ -f "$stage/scripts/set_version_in_sql.pgsql" ] ||
+        echo "TRUNCATE TABLE version; INSERT INTO version(git_hash) VALUES ('aidev');" \
+            > "$stage/scripts/set_version_in_sql.pgsql"
+    "$stage/scripts/install_app.sh" "--postgres-url=$db_url"
+}
+
 step_install() {
     # The framework, lite_account and lite_posts (the app's install needs schemas l2,
-    # lite_account and lite_posts and their registry entries), as the e2e does.
+    # lite_account and lite_posts and their registry entries), as the e2e does; lite_posts
+    # needs reputation_tracker's reptracker_app context, so that goes in before it.
     /l2_framework/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     /lite_account/scripts/install_app.sh "--postgres-url=$db_url" || return 1
+    install_reptracker || return 1
     /lite_posts/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     # Without hivemind registered (and no time given to register) the install must refuse,
     # naming the missing context.
@@ -157,9 +171,10 @@ step_e2e() {
     local apps=/haf_src/tests/integration/system/applications
     cp "$src"/tests/integration/*.py "$apps/" || return 1
     # The staged test finds this repository through LITE_SOCIAL_DIR and the apps it
-    # installs first through L2_FRAMEWORK_DIR / LITE_ACCOUNT_DIR / LITE_POSTS_DIR (its
-    # file location would otherwise name the harness tree).
-    export LITE_SOCIAL_DIR="$src" LITE_POSTS_DIR=/lite_posts LITE_ACCOUNT_DIR=/lite_account L2_FRAMEWORK_DIR=/l2_framework \
+    # installs first through L2_FRAMEWORK_DIR / LITE_ACCOUNT_DIR / REPUTATION_TRACKER_DIR /
+    # LITE_POSTS_DIR (its file location would otherwise name the harness tree).
+    export LITE_SOCIAL_DIR="$src" LITE_POSTS_DIR=/lite_posts REPUTATION_TRACKER_DIR=/reputation_tracker \
+        LITE_ACCOUNT_DIR=/lite_account L2_FRAMEWORK_DIR=/l2_framework \
         HIVED_PATH=/home/hived/bin/hived GET_DEV_KEY_PATH=/home/hived/bin/get_dev_key \
         CLI_WALLET_PATH=/home/hived/bin/cli_wallet BLOCK_LOG_UTIL_PATH=/home/hived/bin/block_log_util \
         COMPRESS_BLOCK_LOG_PATH=/home/hived/bin/compress_block_log DB_URL="$db_url"
