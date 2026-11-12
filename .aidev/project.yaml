@@ -27,14 +27,15 @@ branches:
 # How this project's suites execute (#13892): one kind, stated once. The image is
 # hive/l2_framework's runtime pattern: the HAF testnet image with its entrypoint
 # cleared plus the HAF test-tools harness and, at /l2_framework, /lite_account and
-# /lite_posts, the three apps this one installs on (.aidev/runtime/Dockerfile); hivemind is
+# /lite_posts, the three apps this one installs on, and at /reputation_tracker lite_posts'
+# own dependency (.aidev/runtime/Dockerfile); hivemind is
 # stood in for by tests/sql/hivemind_app_stub.sql. The suites start PostgreSQL (and,
 # for e2e, hived) inside it, so no service stack is declared. It runs as the image's
 # sudo-capable `hived` user, uid 1000 — the uid AIDEV's hosts run the container as;
 # run-checks.sh fails with that reason otherwise.
 environment:
   kind: "container"
-  image: "registry.gitlab.syncad.com/hive/lite_social/aidev-tests@sha256:407f92b8214dfecf707847e18aaa01b89815c3f55726b699844cef9c323fe932"
+  image: "registry.gitlab.syncad.com/hive/lite_social/aidev-tests@sha256:75b8f9a608be2c42c69811214bd21652aa97b091b6ae18701f53a75d24946d1d"
   inputs: [".aidev/runtime/Dockerfile"]
 
 issues:

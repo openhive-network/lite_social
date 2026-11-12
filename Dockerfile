@@ -53,6 +53,7 @@ USER haf_admin
 
 COPY scripts/install_app.sh /app/scripts/install_app.sh
 COPY scripts/process_blocks.sh /app/scripts/process_blocks.sh
+COPY scripts/stop_on_signal.sh /app/scripts/stop_on_signal.sh
 COPY db /app/db
 COPY docker/scripts/docker-entrypoint.sh /app/docker-entrypoint.sh
 

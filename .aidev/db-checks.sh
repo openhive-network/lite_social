@@ -9,9 +9,9 @@
 #
 # One case per step is appended to $L2_CHECK_OUT/cases.tsv (see run-checks.sh); the
 # e2e step also writes its pytest junit there. The harness (HAF's
-# tests/integration/haf-local-tools) is baked into the image at /haf_src and the three
-# apps this one installs on at /l2_framework, /lite_account and /lite_posts by
-# .aidev/runtime/Dockerfile. There is no hivemind in the image: tests/sql/hivemind_app_stub.sql
+# tests/integration/haf-local-tools) is baked into the image at /haf_src and the apps
+# this one installs on at /l2_framework, /lite_account, /reputation_tracker (lite_posts'
+# dependency) and /lite_posts by .aidev/runtime/Dockerfile. There is no hivemind in the image: tests/sql/hivemind_app_stub.sql
 # stands in for it (registry entry + the tables the app reads).
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -36,11 +36,25 @@ run() {  # name command...
     fi
 }
 
+# reputation_tracker's installer reads a version file generate_version_sql.sh writes from git,
+# which the image's checkout has not: install from a staged copy carrying one.
+install_reptracker() {
+    local stage
+    stage="$(mktemp -d)" || return 1
+    cp -R /reputation_tracker/. "$stage/" || return 1
+    [ -f "$stage/scripts/set_version_in_sql.pgsql" ] ||
+        echo "TRUNCATE TABLE version; INSERT INTO version(git_hash) VALUES ('aidev');" \
+            > "$stage/scripts/set_version_in_sql.pgsql"
+    "$stage/scripts/install_app.sh" "--postgres-url=$db_url"
+}
+
 step_install() {
     # The framework, lite_account and lite_posts (the app's install needs schemas l2,
-    # lite_account and lite_posts and their registry entries), as the e2e does.
+    # lite_account and lite_posts and their registry entries), as the e2e does; lite_posts
+    # needs reputation_tracker's reptracker_app context, so that goes in before it.
     /l2_framework/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     /lite_account/scripts/install_app.sh "--postgres-url=$db_url" || return 1
+    install_reptracker || return 1
     /lite_posts/scripts/install_app.sh "--postgres-url=$db_url" || return 1
     # Without hivemind registered (and no time given to register) the install must refuse,
     # naming the missing context.
@@ -113,15 +127,54 @@ context_stages() {  # lite_social's stages as name:min_head_block_distance:block
          WHERE c.name = 'lite_social'"
 }
 
+step_process_blocks_stop() {
+    # SIGTERM (docker stop) cancels the running CALL main: the script exits 0 within
+    # seconds and leaves no session behind.
+    local app_url="$db_url?application_name=lite_social_processing" log="$out/process-blocks.log" pid rc=0
+    scripts/process_blocks.sh "--postgres-url=$app_url" > "$log" 2>&1 &
+    pid=$!
+    for _ in $(seq 60); do
+        [ "$(processing_sessions "state = 'active' AND query LIKE 'CALL main%'")" = 1 ] && break
+        sleep 1
+    done
+    [ "$(processing_sessions "state = 'active' AND query LIKE 'CALL main%'")" = 1 ] || {
+        kill "$pid"; cat "$log"; echo "processing did not reach CALL main"; return 1; }
+    local t0=$SECONDS
+    kill -TERM "$pid"
+    for _ in $(seq 10); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    kill -0 "$pid" 2>/dev/null && { kill -KILL "$pid"; cat "$log"; echo "process_blocks.sh ignored SIGTERM for 10s"; return 1; }
+    wait "$pid" || rc=$?
+    [ "$rc" -eq 0 ] || { cat "$log"; echo "stopped process_blocks.sh exited $rc, not 0"; return 1; }
+    echo "stopped in $((SECONDS - t0))s"
+    for _ in $(seq 5); do
+        [ "$(processing_sessions "true")" = 0 ] && break
+        sleep 1
+    done
+    [ "$(processing_sessions "true")" = 0 ] || { echo "the processing session outlived the stop"; return 1; }
+    # A psql failure that is not a stop keeps its non-zero status (restart policies apply).
+    scripts/process_blocks.sh "--postgres-url=postgresql://haf_admin@127.0.0.1:1/haf_block_log" > "$log" 2>&1 && {
+        cat "$log"; echo "process_blocks.sh against an unreachable database exited 0"; return 1; }
+    return 0
+}
+
+processing_sessions() {  # the number of lite_social_processing sessions matching the condition
+    psql "$db_url" -v ON_ERROR_STOP=on -tAc \
+        "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'lite_social_processing' AND ($1)"
+}
+
 step_e2e() {
     # As scripts/run_e2e_test.sh: the test modules are staged into the harness's
     # applications dir (it provides the haf_node fixture); only ours are run.
     local apps=/haf_src/tests/integration/system/applications
     cp "$src"/tests/integration/*.py "$apps/" || return 1
     # The staged test finds this repository through LITE_SOCIAL_DIR and the apps it
-    # installs first through L2_FRAMEWORK_DIR / LITE_ACCOUNT_DIR / LITE_POSTS_DIR (its
-    # file location would otherwise name the harness tree).
-    export LITE_SOCIAL_DIR="$src" LITE_POSTS_DIR=/lite_posts LITE_ACCOUNT_DIR=/lite_account L2_FRAMEWORK_DIR=/l2_framework \
+    # installs first through L2_FRAMEWORK_DIR / LITE_ACCOUNT_DIR / REPUTATION_TRACKER_DIR /
+    # LITE_POSTS_DIR (its file location would otherwise name the harness tree).
+    export LITE_SOCIAL_DIR="$src" LITE_POSTS_DIR=/lite_posts REPUTATION_TRACKER_DIR=/reputation_tracker \
+        LITE_ACCOUNT_DIR=/lite_account L2_FRAMEWORK_DIR=/l2_framework \
         HIVED_PATH=/home/hived/bin/hived GET_DEV_KEY_PATH=/home/hived/bin/get_dev_key \
         CLI_WALLET_PATH=/home/hived/bin/cli_wallet BLOCK_LOG_UTIL_PATH=/home/hived/bin/block_log_util \
         COMPRESS_BLOCK_LOG_PATH=/home/hived/bin/compress_block_log DB_URL="$db_url"
@@ -132,7 +185,7 @@ step_e2e() {
 
 for s in ${L2_CHECK_STEPS:?L2_CHECK_STEPS must list the steps}; do
     case "$s" in
-        install) run install step_install ;;
+        install) run install step_install; run process-blocks-stop step_process_blocks_stop ;;
         e2e) run e2e step_e2e ;;
         *) echo "unknown step: $s" >&2; status=1 ;;
     esac

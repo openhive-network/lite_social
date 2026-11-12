@@ -355,6 +355,19 @@ BEGIN
   END IF;
   RETURN _num;
 END $f$;
+-- hivemind's own (rep_log10.sql): lite_posts renders a lite author's reputation with it
+CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.rep_log10(_rep BIGINT)
+RETURNS NUMERIC LANGUAGE sql IMMUTABLE AS $f$
+  SELECT CASE WHEN _rep = 0 THEN 25::NUMERIC ELSE
+    ROUND((
+      (CASE WHEN _rep < 0 THEN -1 ELSE 1 END)
+      * GREATEST(
+          FLOOR(LOG(ABS(_rep::FLOAT8)))
+          + ( (LOG(FLOOR(ABS(_rep::FLOAT8) / 10^(FLOOR(LOG(ABS(_rep::FLOAT8))) - 3))) + 1e-8)
+            - FLOOR(LOG(FLOOR(ABS(_rep::FLOAT8) / 10^(FLOOR(LOG(ABS(_rep::FLOAT8))) - 3))) + 1e-8) )
+          - 9, 0) * 9 + 25
+    )::NUMERIC, 2)
+  END $f$;
 CREATE OR REPLACE FUNCTION hivemind_postgrest_utilities.json_date(_date TIMESTAMP DEFAULT NULL)
 RETURNS TEXT LANGUAGE sql IMMUTABLE AS $f$
   SELECT CASE WHEN _date IS NULL OR _date = 'infinity' THEN '1969-12-31T23:59:59'

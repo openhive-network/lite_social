@@ -31,6 +31,10 @@ set -o pipefail
 
 SCRIPTPATH="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 || exit 1; pwd -P )"
 SRCPATH="${SCRIPTPATH}/.."
+# An install cut short by a stop did not install: it exits non-zero (128 + SIGTERM).
+STOP_EXIT_STATUS=143
+# shellcheck source=scripts/stop_on_signal.sh
+. "$SCRIPTPATH/stop_on_signal.sh"
 
 print_help () {
     echo "Usage: $0 [OPTION[=VALUE]]..."
@@ -105,7 +109,10 @@ if [ -n "$HIVEMIND_APP" ] && ! hivemind_registered; then
   echo "Waiting up to ${HIVEMIND_WAIT}s for hivemind (context '${HIVEMIND_APP}') to register in the HAF application registry..."
   deadline=$((SECONDS + HIVEMIND_WAIT))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    sleep "$HIVEMIND_POLL_SECONDS"
+    # sleep ignores the SIGINT run_stoppable sends; waiting on it in the background lets
+    # the stop trap exit at once
+    sleep "$HIVEMIND_POLL_SECONDS" &
+    wait $!
     if hivemind_registered; then
       echo "hivemind registered after $((SECONDS + HIVEMIND_WAIT - deadline))s."
       break
@@ -115,10 +122,10 @@ fi
 
 echo "Installing lite_social into schema/context '${SCHEMA}' (custom_json id '${APP_ID:-$SCHEMA}', hivemind context '${HIVEMIND_APP:-<none>}')..."
 
-psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
+run_stoppable psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "CREATE SCHEMA IF NOT EXISTS ${SCHEMA};"
 
-psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
+run_stoppable psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "SET custom.is_forking = '$IS_FORKING'; SET custom.app_id = '$APP_ID'; SET custom.start_block = '$START_BLOCK'; SET custom.version = '$VERSION'; SET custom.hivemind_app = '$HIVEMIND_APP'; SET custom.hivemind_role = '$HIVEMIND_ROLE'; SET SEARCH_PATH TO ${SCHEMA};" \
   -f "$SRCPATH/db/lite_social.sql" \
   -f "$SRCPATH/db/lite_wrapper.sql"

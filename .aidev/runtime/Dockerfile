@@ -11,19 +11,23 @@
 # rfc8785 + psycopg, pipx + poetry and the HAF test-tools harness
 # (haf_src/tests/integration/haf-local-tools) of the HAF commit the base image was built
 # from, installed as the image's `hived` user (uid 1000, the uid AIDEV runs the container
-# as) — and the l2_framework, lite_account and lite_posts checkouts the e2e installs first
-# (CI's L2_FRAMEWORK_* / LITE_ACCOUNT_* / LITE_POSTS_* clones), pinned here by commit.
+# as) — and the l2_framework, lite_account, reputation_tracker and lite_posts checkouts the
+# e2e installs first (CI's L2_FRAMEWORK_* / LITE_ACCOUNT_* / REPUTATION_TRACKER_* /
+# LITE_POSTS_* clones), pinned here by commit.
 # hivemind is NOT here: tests/sql/hivemind_app_stub.sql stands in for it.
 #
 # Base: hive/haf/testnet:6f476cfd = HAF develop 46558ea2 (the L2 digest/pubkey C
-# functions). Re-pin HAF's two ARGs together; the three *_COMMIT args follow the
-# dependency repos' master. Build with .aidev/runtime/build.sh.
+# functions). Re-pin HAF's two ARGs together; L2_FRAMEWORK_COMMIT, LITE_ACCOUNT_COMMIT and
+# LITE_POSTS_COMMIT follow the dependency repos' master, REPUTATION_TRACKER_COMMIT
+# hive/reputation_tracker develop (as lite_posts' own runtime pins it). Build with
+# .aidev/runtime/build.sh.
 FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:34b5e138ffadfea20f4bc86cc6cc1ba1d774534970ee2d195e6c0927cd32061f
 
 ARG HAF_COMMIT=46558ea2e814fb3af0365896ea7a7a02f4a327a2
 ARG L2_FRAMEWORK_COMMIT=c3c16f6068a2f6fc5c12fed894b65bc036fa6473
 ARG LITE_ACCOUNT_COMMIT=65826681142cb658bb6ba899175c616b2599590f
-ARG LITE_POSTS_COMMIT=cc1f870d6f904f273d0d148f37c7c95d60fc6272
+ARG LITE_POSTS_COMMIT=510ee6332b5b7a1d688cb898a9408a4bd410681e
+ARG REPUTATION_TRACKER_COMMIT=1ec5907eab1c31963c2312ffc2dca2acb0c799e4
 ARG POETRY_VERSION=2.1.3
 ARG SQLFLUFF_VERSION=4.4.0
 
@@ -35,8 +39,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git shellcheck \
     && rm -rf /var/lib/apt/lists/* \
     && python3.14 -m pip install -q --break-system-packages "sqlfluff==${SQLFLUFF_VERSION}" rfc8785 "psycopg[binary]" \
-    && mkdir /haf_src /l2_framework /lite_account /lite_posts \
-    && chown hived:users /haf_src /l2_framework /lite_account /lite_posts
+    && mkdir /haf_src /l2_framework /lite_account /reputation_tracker /lite_posts \
+    && chown hived:users /haf_src /l2_framework /lite_account /reputation_tracker /lite_posts
 
 # The suites reach PostgreSQL over localhost TCP as haf_admin (test-tools' DB_URL);
 # the entrypoint renders this into pg_hba.conf, as run_e2e_test.sh patches it in CI.
@@ -49,8 +53,8 @@ RUN cd /haf_src \
     && git init -q && git remote add origin https://gitlab.syncad.com/hive/haf.git \
     && git fetch -q --depth 1 origin "${HAF_COMMIT}" && git checkout -q FETCH_HEAD \
     && rm -rf .git
-# The three apps this one depends on (master at the *_COMMIT args): the e2e installs
-# them before the app, as CI's test_e2e does from clones.
+# The apps this one depends on, and reputation_tracker, which lite_posts depends on (at the
+# *_COMMIT args): the e2e installs them before the app, as CI's test_e2e does from clones.
 RUN cd /l2_framework \
     && git init -q && git remote add origin https://gitlab.syncad.com/hive/l2_framework.git \
     && git fetch -q --depth 1 origin "${L2_FRAMEWORK_COMMIT}" && git checkout -q FETCH_HEAD \
@@ -58,6 +62,10 @@ RUN cd /l2_framework \
 RUN cd /lite_account \
     && git init -q && git remote add origin https://gitlab.syncad.com/hive/lite_account.git \
     && git fetch -q --depth 1 origin "${LITE_ACCOUNT_COMMIT}" && git checkout -q FETCH_HEAD \
+    && rm -rf .git
+RUN cd /reputation_tracker \
+    && git init -q && git remote add origin https://gitlab.syncad.com/hive/reputation_tracker.git \
+    && git fetch -q --depth 1 origin "${REPUTATION_TRACKER_COMMIT}" && git checkout -q FETCH_HEAD \
     && rm -rf .git
 RUN cd /lite_posts \
     && git init -q && git remote add origin https://gitlab.syncad.com/hive/lite_posts.git \

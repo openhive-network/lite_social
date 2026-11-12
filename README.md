@@ -257,7 +257,7 @@ test has them, plus the feed cache, follow tables and subscriptions). There is n
 hivemind in CI.
 
 It needs a testnet HAF image carrying the l2 crypto C functions and checkouts of the
-three dependencies:
+three dependencies and of reputation_tracker (lite_posts' dependency, installed before it):
 
 ```bash
 HAF_TESTNET_IMAGE=<testnet-haf-with-l2-crypto> \
@@ -265,6 +265,7 @@ HAF_SRC_DIR=/path/to/haf \
 L2_FRAMEWORK_DIR=/path/to/l2_framework \
 LITE_ACCOUNT_DIR=/path/to/lite_account \
 LITE_POSTS_DIR=/path/to/lite_posts \
+REPUTATION_TRACKER_DIR=/path/to/reputation_tracker \
   ./scripts/run_e2e_test.sh
 ```
 
