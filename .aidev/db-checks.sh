@@ -113,6 +113,44 @@ context_stages() {  # lite_social's stages as name:min_head_block_distance:block
          WHERE c.name = 'lite_social'"
 }
 
+step_process_blocks_stop() {
+    # SIGTERM (docker stop) cancels the running CALL main: the script exits 0 within
+    # seconds and leaves no session behind.
+    local app_url="$db_url?application_name=lite_social_processing" log="$out/process-blocks.log" pid rc=0
+    scripts/process_blocks.sh "--postgres-url=$app_url" > "$log" 2>&1 &
+    pid=$!
+    for _ in $(seq 60); do
+        [ "$(processing_sessions "state = 'active' AND query LIKE 'CALL main%'")" = 1 ] && break
+        sleep 1
+    done
+    [ "$(processing_sessions "state = 'active' AND query LIKE 'CALL main%'")" = 1 ] || {
+        kill "$pid"; cat "$log"; echo "processing did not reach CALL main"; return 1; }
+    local t0=$SECONDS
+    kill -TERM "$pid"
+    for _ in $(seq 10); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    kill -0 "$pid" 2>/dev/null && { kill -KILL "$pid"; cat "$log"; echo "process_blocks.sh ignored SIGTERM for 10s"; return 1; }
+    wait "$pid" || rc=$?
+    [ "$rc" -eq 0 ] || { cat "$log"; echo "stopped process_blocks.sh exited $rc, not 0"; return 1; }
+    echo "stopped in $((SECONDS - t0))s"
+    for _ in $(seq 5); do
+        [ "$(processing_sessions "true")" = 0 ] && break
+        sleep 1
+    done
+    [ "$(processing_sessions "true")" = 0 ] || { echo "the processing session outlived the stop"; return 1; }
+    # A psql failure that is not a stop keeps its non-zero status (restart policies apply).
+    scripts/process_blocks.sh "--postgres-url=postgresql://haf_admin@127.0.0.1:1/haf_block_log" > "$log" 2>&1 && {
+        cat "$log"; echo "process_blocks.sh against an unreachable database exited 0"; return 1; }
+    return 0
+}
+
+processing_sessions() {  # the number of lite_social_processing sessions matching the condition
+    psql "$db_url" -v ON_ERROR_STOP=on -tAc \
+        "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'lite_social_processing' AND ($1)"
+}
+
 step_e2e() {
     # As scripts/run_e2e_test.sh: the test modules are staged into the harness's
     # applications dir (it provides the haf_node fixture); only ours are run.
@@ -132,7 +170,7 @@ step_e2e() {
 
 for s in ${L2_CHECK_STEPS:?L2_CHECK_STEPS must list the steps}; do
     case "$s" in
-        install) run install step_install ;;
+        install) run install step_install; run process-blocks-stop step_process_blocks_stop ;;
         e2e) run e2e step_e2e ;;
         *) echo "unknown step: $s" >&2; status=1 ;;
     esac

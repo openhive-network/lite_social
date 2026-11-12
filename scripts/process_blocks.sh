@@ -3,6 +3,13 @@
 set -e
 set -o pipefail
 
+SCRIPTPATH="$( cd -- "$(dirname "$0")" >/dev/null 2>&1 || exit 1; pwd -P )"
+# A requested stop (docker stop) is a clean exit; a psql failure keeps its status so a
+# restart policy restarts the processor.
+STOP_EXIT_STATUS=0
+# shellcheck source=scripts/stop_on_signal.sh
+. "$SCRIPTPATH/stop_on_signal.sh"
+
 print_help () {
     echo "Usage: $0 [OPTION[=VALUE]]..."
     echo "  --host=VALUE          PostgreSQL host (default: haf)"
@@ -40,7 +47,7 @@ echo "Starting lite_social processing (stop-at=${BLOCK_LIMIT})..."
 # Record startup time so a container healthcheck can confirm the processor started.
 date -uIseconds > /tmp/lite_social_startup_time.txt
 
-psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
+run_stoppable psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on \
   -c "\timing" \
   -c "SET SEARCH_PATH TO ${SCHEMA}, hive, hafd, public;" \
   -c "CALL main('${SCHEMA}'::hive.context_name, ${BLOCK_LIMIT});"
