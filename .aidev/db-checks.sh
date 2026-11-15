@@ -128,10 +128,30 @@ context_stages() {  # lite_social's stages as name:min_head_block_distance:block
 }
 
 step_process_blocks_stop() {
+    process_blocks_stops_on_term "" || return 1
+    # With LOG_FILE set the output goes to the file as well, through to the last line.
+    local log_file="$out/process-blocks-log-file.log"
+    rm -f "$log_file"
+    process_blocks_stops_on_term "$log_file" || return 1
+    local line
+    for line in 'Starting lite_social processing' 'Stopped (command exit status'; do
+        grep -qF "$line" "$out/process-blocks.log" || {
+            cat "$out/process-blocks.log"; echo "stdout lacks '$line' with LOG_FILE set"; return 1; }
+        grep -qF "$line" "$log_file" || {
+            cat "$log_file"; echo "LOG_FILE lacks '$line'"; return 1; }
+    done
+    # A psql failure that is not a stop keeps its non-zero status (restart policies apply).
+    LOG_FILE="$log_file" scripts/process_blocks.sh "--postgres-url=postgresql://haf_admin@127.0.0.1:1/haf_block_log" \
+        > "$out/process-blocks.log" 2>&1 && {
+        cat "$out/process-blocks.log"; echo "process_blocks.sh against an unreachable database exited 0"; return 1; }
+    return 0
+}
+
+process_blocks_stops_on_term() {  # LOG_FILE value
     # SIGTERM (docker stop) cancels the running CALL main: the script exits 0 within
     # seconds and leaves no session behind.
     local app_url="$db_url?application_name=lite_social_processing" log="$out/process-blocks.log" pid rc=0
-    scripts/process_blocks.sh "--postgres-url=$app_url" > "$log" 2>&1 &
+    LOG_FILE="$1" scripts/process_blocks.sh "--postgres-url=$app_url" > "$log" 2>&1 &
     pid=$!
     for _ in $(seq 60); do
         [ "$(processing_sessions "state = 'active' AND query LIKE 'CALL main%'")" = 1 ] && break
@@ -154,10 +174,6 @@ step_process_blocks_stop() {
         sleep 1
     done
     [ "$(processing_sessions "true")" = 0 ] || { echo "the processing session outlived the stop"; return 1; }
-    # A psql failure that is not a stop keeps its non-zero status (restart policies apply).
-    scripts/process_blocks.sh "--postgres-url=postgresql://haf_admin@127.0.0.1:1/haf_block_log" > "$log" 2>&1 && {
-        cat "$log"; echo "process_blocks.sh against an unreachable database exited 0"; return 1; }
-    return 0
 }
 
 processing_sessions() {  # the number of lite_social_processing sessions matching the condition
