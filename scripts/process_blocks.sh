@@ -10,6 +10,16 @@ STOP_EXIT_STATUS=0
 # shellcheck source=scripts/stop_on_signal.sh
 . "$SCRIPTPATH/stop_on_signal.sh"
 
+# Also append all output to LOG_FILE when set (haf_api_node keeps it in the datadir).
+# tee -i ignores the SIGINT a stop may deliver to the process group. Bash does not wait for
+# a process substitution, so on exit close our end and wait for tee: otherwise the
+# container (this script is its PID 1) can end before tee has written the last lines.
+if [ -n "${LOG_FILE:-}" ]; then
+  exec > >(tee -ia "$LOG_FILE") 2>&1
+  _log_tee_pid=$!
+  trap 'exec >&- 2>&-; wait "$_log_tee_pid" 2>/dev/null || true' EXIT
+fi
+
 print_help () {
     echo "Usage: $0 [OPTION[=VALUE]]..."
     echo "  --host=VALUE          PostgreSQL host (default: haf)"
