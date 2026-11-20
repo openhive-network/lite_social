@@ -500,6 +500,33 @@ def unbounded_block_scans(session, query: str, params: dict) -> list[dict]:
     return found
 
 
+def wait_for_custom_json_index(session: Session, timeout: int = 120) -> tuple[str, str, bool]:
+    """lite_social's custom_json type index (hive.register_custom_json_type_index at install),
+    once hived's index controller has built it: (index name, status, valid in pg_index).
+    Each poll ends the session's transaction, which CREATE INDEX CONCURRENTLY waits out."""
+    query = text("""
+        SELECT r.index_name, ic.status::text, i.indisvalid
+        FROM hafd.custom_json_type_index_requests r
+        JOIN hafd.contexts c ON c.id = r.context_id
+        LEFT JOIN hafd.indexes_constraints ic
+          ON ic.table_name = 'hafd.operations' AND ic.index_constraint_name = r.index_name
+        LEFT JOIN pg_index i ON i.indexrelid = to_regclass('hafd.' || r.index_name)
+        WHERE c.name = :c""")
+    row = None
+    for _ in range(timeout):
+        row = session.execute(query, {"c": LS_SCHEMA}).one_or_none()
+        session.commit()
+        if row is not None and row[1] == "created" and row[2]:
+            return row[0], row[1], row[2]
+        time.sleep(1)
+    builds = session.execute(text(
+        "SELECT index_constraint_name, deferred_by FROM hive.missing_index_builds(1000, interval '6 hours')")).all()
+    stages = session.execute(text(
+        "SELECT name, ((loop).current_stage).name, current_block_num FROM hafd.contexts ORDER BY name")).all()
+    session.commit()
+    raise AssertionError(f"custom_json type index not built in {timeout}s: {row}; builds {builds}; contexts {stages}")
+
+
 def block_time(session, block: int) -> str:
     return session.execute(text("SELECT to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS')"
                                 " FROM lite_social.blocks_view WHERE num = :b"), {"b": block}).scalar()
@@ -1496,3 +1523,8 @@ def notifications(session: Session, haf_node: Any, wallet: tt.Wallet, init_node:
                            {"c": carol}).scalar() == 0
     rows |= {(carol, "mention", im, "initminer", "n-unmuted", 25)}
     assert notification_rows(session) == rows
+
+    # HAF builds an app-registered hafd.operations index once no context is finalizing its
+    # sync (haf#500): lite_social's custom_json type index exists with the apps at head
+    index_name, _, _ = wait_for_custom_json_index(session)
+    assert index_name.startswith("hive_operations_custom_json_block_num_")
