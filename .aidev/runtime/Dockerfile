@@ -16,14 +16,14 @@
 # LITE_POSTS_* clones), pinned here by commit.
 # hivemind is NOT here: tests/sql/hivemind_app_stub.sql stands in for it.
 #
-# Base: hive/haf/testnet:v-l2-ec8b7b47 (its amd64 manifest) = HAF develop ec8b7b47
-# (delegate_rc as its own operation; the L2 digest/pubkey C functions). Re-pin HAF's two ARGs
+# Base: hive/haf/testnet:v-l2-342a9ff2 (its amd64 manifest) = HAF develop 342a9ff2
+# (hive develop 5bd32b23; the L2 digest/pubkey C functions). Re-pin HAF's two ARGs
 # together; L2_FRAMEWORK_COMMIT, LITE_ACCOUNT_COMMIT and LITE_POSTS_COMMIT follow the
 # dependency repos' master, REPUTATION_TRACKER_COMMIT hive/reputation_tracker develop (as
 # lite_posts' own runtime pins it). Build with .aidev/runtime/build.sh.
-FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:878705d172864511fcb4eaa1e6a7b51e8723e62fd49dfd515e1a757568fff371
+FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:d6714e7af5f1890b843f89848339feba8f80e23cbdd33b72942346ecaabc6c36
 
-ARG HAF_COMMIT=ec8b7b4798c8ce417b99f14d704d5cf3922102cb
+ARG HAF_COMMIT=342a9ff2390a3a92f4478725b2371ab1e714959e
 ARG L2_FRAMEWORK_COMMIT=c3c16f6068a2f6fc5c12fed894b65bc036fa6473
 ARG LITE_ACCOUNT_COMMIT=65826681142cb658bb6ba899175c616b2599590f
 ARG LITE_POSTS_COMMIT=510ee6332b5b7a1d688cb898a9408a4bd410681e
