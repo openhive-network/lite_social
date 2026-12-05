@@ -169,11 +169,18 @@ test_e2e_test_namespace:
     LITE_SOCIAL_APP_ID: "lite_social_test"
 
 # App image (install_app | process_blocks entrypoints), same pattern as l2_framework:
-# <registry>/<project>/lite-social:<short sha>, plus :latest on the default branch and the tag
-# name on protected tags.
+# <registry>/<project>/lite-social:<short sha>, or only the tag name on protected tags.
+# Not run on master or aidev/integration: AIDEV publishes those images (its promote
+# the integration channel, its hand-off follower master's :<short sha> and :latest,
+# see publish: in .aidev/project.yaml), and a second build here would overwrite
+# their :<short sha> with a different digest. Nothing later in the pipeline uses it.
 build_images:
   extends: .docker_image_builder_job_template
   stage: build
+  rules:
+  - if: $CI_COMMIT_BRANCH == "master" || $CI_COMMIT_BRANCH == "aidev/integration"
+    when: never
+  - when: on_success
   before_script:
   - !reference [.docker_image_builder_job_template, before_script]
   - |

@@ -109,23 +109,17 @@ if [ -z "$IMAGE_REVISION" ] || [ -z "$IMAGE_VERSION" ]; then
   exit 1
 fi
 
+# :latest and master's :<short sha> are AIDEV's (the stable channel in
+# .aidev/project.yaml): a protected tag usually names a master commit, so its
+# pipeline pushes only the version tag rather than overwrite that :<short sha>
 if [ -n "${PUSH:-}" ]; then
-  docker push "${REGISTRY}:${TAG}"
-  echo "Pushed image tag ${TAG}"
-
-  # Add 'latest' tag on develop branch
-  if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-develop}" ]; then
-    echo "Tagging with 'latest' for develop branch..."
-    docker tag "${REGISTRY}:${TAG}" "${REGISTRY}:latest"
-    docker push "${REGISTRY}:latest"
-    echo "Pushed 'latest' tag"
-  fi
-
-  # Add version tag on protected tags
   if [ -n "${CI_COMMIT_TAG:-}" ] && [ "${CI_COMMIT_REF_PROTECTED:-}" = "true" ]; then
     echo "Tagging with version tag '${CI_COMMIT_TAG}'..."
     docker tag "${REGISTRY}:${TAG}" "${REGISTRY}:${CI_COMMIT_TAG}"
     docker push "${REGISTRY}:${CI_COMMIT_TAG}"
     echo "Pushed version tag '${CI_COMMIT_TAG}'"
+  else
+    docker push "${REGISTRY}:${TAG}"
+    echo "Pushed image tag ${TAG}"
   fi
 fi
