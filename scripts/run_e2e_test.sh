@@ -80,8 +80,9 @@ docker exec "$CONTAINER" bash -lc '
   export PATH="$HOME/.local/bin:$PATH"
   # PEP 668: Debian-managed Python in the HAF image; throwaway container. The image points
   # pip at an internal cache whose name resolves flakily (IPv6-only record), so retry and
-  # finally fall back to the public index.
-  pip_install() { python3.14 -m pip install -q --break-system-packages pipx; }
+  # finally fall back to the public index. pipx>=1.19.3 needs a newer packaging than Debian
+  # ships, and >=1.20.0 rejects the group-writable ~/.local/share of the HAF image.
+  pip_install() { python3.14 -m pip install -q --break-system-packages pipx==1.19.2; }
   pip_install || { sleep 5; pip_install; } || { sleep 10; pip_install; } || {
     echo "pip via ${PIP_INDEX_URL:-default index} failed; falling back to public PyPI"
     unset PIP_INDEX_URL PIP_TRUSTED_HOST
