@@ -9,21 +9,24 @@
 # time (the suites run with --network none, so it has to be here): git, shellcheck,
 # sqlfluff (CI's lint_sql_scripts, at a release that runs on the image's Python 3.14),
 # rfc8785 + psycopg, pipx + poetry and the HAF test-tools harness
-# (haf_src/tests/integration/haf-local-tools) of the HAF commit the base image was built
-# from, installed as the image's `hived` user (uid 1000, the uid AIDEV runs the container
+# (haf_src/tests/integration/haf-local-tools) of HAF develop at HAF_COMMIT, as CI's
+# test_e2e clones it (HAF_COMMIT: develop), installed as the image's `hived` user (uid 1000, the uid AIDEV runs the container
 # as) — and the l2_framework, lite_account, reputation_tracker and lite_posts checkouts the
 # e2e installs first (CI's L2_FRAMEWORK_* / LITE_ACCOUNT_* / REPUTATION_TRACKER_* /
 # LITE_POSTS_* clones), pinned here by commit.
 # hivemind is NOT here: tests/sql/hivemind_app_stub.sql stands in for it.
 #
-# Base: hive/haf/testnet:v-l2-c7f79db4 (its amd64 manifest) = HAF develop c7f79db4
-# (hive develop 03e81875; the L2 digest/pubkey C functions). Re-pin HAF's two ARGs
-# together; L2_FRAMEWORK_COMMIT, LITE_ACCOUNT_COMMIT and LITE_POSTS_COMMIT follow the
+# Base: hive/haf/testnet:pin-v-l2-c7f79db4, a kept pin- tag created with `aidev image
+# pin` on the amd64 manifest of testnet:v-l2-c7f79db4 = HAF develop c7f79db4
+# (hive develop 03e81875; the L2 digest/pubkey C functions). HAF_COMMIT pins only the
+# harness and follows HAF develop, as CI pairs develop's harness with this image: the
+# test module uses what develop's haf-local-tools lock installs (since haf#568 the wax
+# test-tools on hiveio-api, without hiveio-schemas). L2_FRAMEWORK_COMMIT, LITE_ACCOUNT_COMMIT and LITE_POSTS_COMMIT follow the
 # dependency repos' master, REPUTATION_TRACKER_COMMIT hive/reputation_tracker develop (as
 # lite_posts' own runtime pins it). Build with .aidev/runtime/build.sh.
-FROM registry.gitlab.syncad.com/hive/haf/testnet@sha256:b4640649f8464cb5d3daa18dce1dd8630ce7f816bc3c90b817b105bf02051459
+FROM registry.gitlab.syncad.com/hive/haf/testnet:pin-v-l2-c7f79db4@sha256:b4640649f8464cb5d3daa18dce1dd8630ce7f816bc3c90b817b105bf02051459
 
-ARG HAF_COMMIT=c7f79db49d7aca2337ad65d55211310fb5bc7a5d
+ARG HAF_COMMIT=b6540cd90b89017017ed3de711e8a9c8f928f4b8
 ARG L2_FRAMEWORK_COMMIT=c3c16f6068a2f6fc5c12fed894b65bc036fa6473
 ARG LITE_ACCOUNT_COMMIT=65826681142cb658bb6ba899175c616b2599590f
 ARG LITE_POSTS_COMMIT=510ee6332b5b7a1d688cb898a9408a4bd410681e

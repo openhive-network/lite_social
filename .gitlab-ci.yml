@@ -15,11 +15,13 @@ variables:
   # HAF tags images by the last commit touching HAF sources (tests excluded), so this is
   # develop's last source commit, not necessarily its head. HAF_COMMIT selects the HAF
   # checkout cloned for the test-tools harness (tests/integration/haf-local-tools).
-  # The v-l2-… tag survives hive/haf's registry cleanup (sha-named tags are deleted after
-  # 7 days; this is the same manifest testnet:c7f79db4 names, HAF develop c7f79db4:
+  # Pinned by a kept pin- tag created with `aidev image pin` (see
+  # docs/operations/upstream-image-pins.md in aidev) plus its digest: hive/haf's commit
+  # tags are re-pushed by re-run pipelines and removed by its registry cleanup, the pin
+  # tag is not. It names the amd64 manifest of testnet:v-l2-c7f79db4, HAF develop c7f79db4:
   # hive develop 03e81875's p2p hardening, haf#523's account_operations reorder and
-  # index builds shared with helper sessions, haf#524's index restore NOTICEs/WARNINGs).
-  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:v-l2-c7f79db4"
+  # index builds shared with helper sessions, haf#524's index restore NOTICEs/WARNINGs.
+  HAF_TESTNET_IMAGE: "registry.gitlab.syncad.com/hive/haf/testnet:pin-v-l2-c7f79db4@sha256:b4640649f8464cb5d3daa18dce1dd8630ce7f816bc3c90b817b105bf02051459"
   HAF_COMMIT: "develop"
   # lite_social is a CONSUMER of the l2_framework, lite_account AND lite_posts, and lite_posts
   # of reputation_tracker: all four are installed first (schemas `l2`, `lite_account`,
@@ -82,7 +84,7 @@ default:
 
 lint_bash_scripts:
   extends: .lint_job
-  image: koalaman/shellcheck-alpine:latest
+  image: koalaman/shellcheck-alpine:v0.12.0
   script:
   - find . -name .git -type d -prune -o -type f -name
     \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
@@ -169,11 +171,18 @@ test_e2e_test_namespace:
     LITE_SOCIAL_APP_ID: "lite_social_test"
 
 # App image (install_app | process_blocks entrypoints), same pattern as l2_framework:
-# <registry>/<project>/lite-social:<short sha>, plus :latest on the default branch and the tag
-# name on protected tags.
+# <registry>/<project>/lite-social:<short sha>, or only the tag name on protected tags.
+# Not run on master or aidev/integration: AIDEV publishes those images (its promote
+# the integration channel, its hand-off follower master's :<short sha> and :latest,
+# see publish: in .aidev/project.yaml), and a second build here would overwrite
+# their :<short sha> with a different digest. Nothing later in the pipeline uses it.
 build_images:
   extends: .docker_image_builder_job_template
   stage: build
+  rules:
+  - if: $CI_COMMIT_BRANCH == "master" || $CI_COMMIT_BRANCH == "aidev/integration"
+    when: never
+  - when: on_success
   before_script:
   - !reference [.docker_image_builder_job_template, before_script]
   - |

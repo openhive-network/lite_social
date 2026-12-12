@@ -47,8 +47,8 @@ Every suite runs in the digest-pinned
 `runtime/Dockerfile`, as `docker run --network none --user 1000:1000 -v <workspace>:/work`:
 the HAF **testnet** image (its PostgreSQL, hive_fork_manager with the L2 primitives,
 hived) with the entrypoint cleared, plus git, shellcheck, sqlfluff, rfc8785, psycopg,
-poetry, the HAF test-tools harness (a HAF checkout at the image's commit under
-`/haf_src`, its `tests/integration/haf-local-tools` env installed) and the apps this one
+poetry, the HAF test-tools harness (a HAF develop checkout under `/haf_src`, its
+`tests/integration/haf-local-tools` env installed, as CI's `test_e2e` clones develop) and the apps this one
 installs on (`/l2_framework`, `/lite_account`, `/lite_posts`: their master at the
 Dockerfile's `*_COMMIT` args), with lite_posts' own dependency `/reputation_tracker`
 (its develop) — everything `scripts/run_e2e_test.sh` installs into a CI
@@ -70,8 +70,9 @@ docker run --rm --network none --user 1000:1000 -v "$PWD:/work" -w /work \
 ### Re-pinning
 
 `runtime/Dockerfile` is the image's only input (`environment.inputs`): its `FROM` pins the
-HAF testnet image by digest, `HAF_COMMIT` the matching HAF source for the harness (move
-the two together), and `L2_FRAMEWORK_COMMIT` / `LITE_ACCOUNT_COMMIT` / `LITE_POSTS_COMMIT`
+HAF testnet image by digest, `HAF_COMMIT` the HAF develop commit whose harness is
+baked in (CI's `test_e2e` runs develop's harness against the same image, so it follows
+develop rather than the image's commit), and `L2_FRAMEWORK_COMMIT` / `LITE_ACCOUNT_COMMIT` / `LITE_POSTS_COMMIT`
 / `REPUTATION_TRACKER_COMMIT` the apps the suites install on (follow their master —
 reputation_tracker's develop — as CI's `*_COMMIT` variables do). A
 Dockerfile change needs a rebuild and the new digest in `project.yaml`'s

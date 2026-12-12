@@ -35,7 +35,7 @@ branches:
 # run-checks.sh fails with that reason otherwise.
 environment:
   kind: "container"
-  image: "registry.gitlab.syncad.com/hive/lite_social/aidev-tests@sha256:36bed1b5bdb99502f02b9ddc2adcf9dd25e127143d87f00b8ad31f6c1da9c700"
+  image: "registry.gitlab.syncad.com/hive/lite_social/aidev-tests@sha256:f6aa3129ab749d9864e8d4bae491ab15e0f31b73c5d718eb5c28c90db53b045d"
   inputs: [".aidev/runtime/Dockerfile"]
 
 issues:
@@ -84,3 +84,40 @@ verification:
 
 # Capability grants for target-side code. Empty until this project needs one.
 capabilities: []
+
+# Images AIDEV builds and pushes on every promote to branches.integration (#23),
+# in the repository CI's build_images pushes (scripts/build_images.sh) and
+# aidev's stack harness resolves as hive/lite_social/lite-social:<sha8>. One
+# image, the Dockerfile's `full` stage. `inputs` are what its COPY lines read, so
+# a promote touching only tests, docs, .aidev/ or CI files re-tags the previous
+# digest instead of building. The commit is stamped rather than passed as
+# GIT_COMMIT_SHA (a per-commit arg is refused beside `inputs`): stamp_env sets
+# LITE_SOCIAL_VERSION, which install_app.sh reports as lite.get_info's version,
+# and the stamp also writes org.opencontainers.image.revision. The other per-commit
+# labels CI passes (BUILD_TIME, GIT_LAST_*) are left at their empty ARG defaults.
+# The stable channel follows master: after each hand-off merge, aidev's hand-off
+# follower (aidev#20728) publishes the new master tip as :<sha8> and :aidev-<sha8>
+# and moves :latest, the tag CI moved on master before AIDEV took it over. CI's
+# build_images no longer pushes on master or aidev/integration.
+publish:
+  images:
+    - name: lite-social
+      repository: registry.gitlab.syncad.com/hive/lite_social/lite-social
+      dockerfile: Dockerfile
+      context: .
+      target: full
+      args:
+        GIT_CURRENT_BRANCH: ${AIDEV_COMMIT_BRANCH}
+      inputs:
+        - Dockerfile
+        - db
+        - docker/scripts/docker-entrypoint.sh
+        - scripts/install_app.sh
+        - scripts/process_blocks.sh
+        - scripts/stop_on_signal.sh
+      stamp_env:
+        LITE_SOCIAL_VERSION: "${AIDEV_COMMIT_SHA}"
+  channels:
+    integration: integration
+    stable: latest
+  credentials: hive-registry
